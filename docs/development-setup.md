@@ -17,8 +17,9 @@ docker compose up -d
 # 로그 확인
 docker compose logs -f
 
-# 마이그레이션 실행 (컨테이너 내부에서)
-docker compose exec app npm run db:migrate
+# 스키마 동기화는 `up` 때마다 일회성 migrate 서비스가 앱보다 먼저 실행합니다.
+# 다시 실행하려면:
+docker compose run --rm migrate
 
 # 데이터베이스 상태 확인
 docker compose exec db psql -U papyrus_user -d papyrus_db -c "\dt"
@@ -125,8 +126,8 @@ cp .env.example .env
 # 프로덕션 시작
 docker compose up -d
 
-# 초기 마이그레이션
-docker compose exec app npm run db:migrate
+# 스키마 동기화는 migrate 서비스가 앱 시작 전에 자동으로 실행합니다 (로그 확인)
+docker compose logs migrate
 
 # 상태 확인
 docker compose ps

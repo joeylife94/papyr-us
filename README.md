@@ -123,15 +123,24 @@ Technology presence is not, by itself, a production-readiness claim; accepted be
 
 ## Local execution
 
-Copy the repository environment template and use the repository's Docker/Compose path for local/integration execution:
+Copy the repository environment template, give it a JWT secret, and start the Docker Compose stack:
 
 ```bash
 git clone https://github.com/joeylife94/papyr-us.git
 cd papyr-us
 cp .env.example .env
 
+# Required: the app runs with NODE_ENV=production in Compose and refuses to start with an
+# empty, example or shorter-than-32-character JWT_SECRET.
+sed -i.bak "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env && rm .env.bak
+# Recommended: list your own account's email in ADMIN_EMAILS to get the admin panel.
+
 docker compose up --build -d
 ```
+
+`docker compose up` starts PostgreSQL and Redis, runs the one-shot `migrate` service (the same schema synchronization as the Firebat deployment), and starts the app only after it succeeds. Open <http://localhost:5001> and register an account. `/health` reports `"status":"healthy"` once the database, its schema, uploads and Redis are ready. The session cookies are `Secure` in production mode, so use `localhost` or put HTTPS in front of the app.
+
+In production mode `/metrics` is served only to a scraper that sends `Authorization: Bearer <METRICS_TOKEN>` (see `.env.example` and [`docs/monitoring-guide.md`](docs/monitoring-guide.md)).
 
 Local values in `.env` must be treated as local/integration configuration. Do not reuse development credentials or placeholders as production secrets.
 

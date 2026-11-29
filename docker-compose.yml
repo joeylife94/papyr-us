@@ -33,8 +33,31 @@ services:
       timeout: 5s
       retries: 5
 
+  # Brings the database schema up to date, then exits. The app starts only after it succeeds.
+  # It is the same schema synchronization as the Firebat deployment (Dockerfile.firebat, target
+  # `migrate`): drop the derived FTS objects, move legacy rows into the default organization,
+  # drizzle-kit push --force, re-create FTS. It is idempotent and runs on every `up`.
+  # `push --force` applies whatever the schema requires, including statements drizzle-kit flags
+  # as data loss: back up before upgrading a database that holds data
+  # (`docker compose --profile backup run --rm backup`).
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.firebat
+      target: migrate
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@db:5432/${DATABASE_NAME}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: 'no'
+
   app:
-    build: .
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
+        GIT_REVISION: ${GIT_REVISION:-unknown}
     restart: always
     ports:
       - '5001:5001'
@@ -43,7 +66,7 @@ services:
     environment:
       - NODE_ENV=production
       # Override DATABASE_URL for Docker internal network (env_file uses localhost)
-      - DATABASE_URL=postgresql://papyrus_user:papyrus_password_2024@db:5432/papyrus_db
+      - DATABASE_URL=postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@db:5432/${DATABASE_NAME}
       # Connect to Redis when redis profile is active
       - REDIS_URL=redis://redis:6379
     depends_on:
@@ -51,6 +74,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     volumes:
       - ./logs:/app/logs
     healthcheck:
