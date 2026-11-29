@@ -32,14 +32,26 @@ export function resetShutdownState(): void {
   draining = false;
 }
 
+/**
+ * Tables every request path depends on. A reachable database without them has not had the
+ * schema sync run (`migrate` in docker-compose.yml / compose.firebat.yml), and every API call
+ * would fail, so the instance must not report itself healthy or ready.
+ */
+const REQUIRED_TABLES = ['users', 'organizations', 'teams', 'wiki_pages'] as const;
+const SCHEMA_QUERY = `SELECT (${REQUIRED_TABLES.map((t) => `to_regclass('${t}') IS NOT NULL`).join(
+  ' AND '
+)}) AS schema_ready`;
+
 async function checkDependencies(storage: Pick<DBStorage, 'pool'>) {
   let database = 'degraded';
+  let schema = 'unknown';
   let redis = isRedisEnabled() ? 'degraded' : 'disabled';
   let uploads = 'degraded';
 
   try {
-    await storage.pool.query('SELECT 1');
+    const result = await storage.pool.query(SCHEMA_QUERY);
     database = 'ready';
+    schema = result?.rows?.[0]?.schema_ready === true ? 'ready' : 'missing';
   } catch {
     database = 'degraded';
   }
@@ -66,14 +78,17 @@ async function checkDependencies(storage: Pick<DBStorage, 'pool'>) {
   }
 
   const healthy =
-    database === 'ready' && uploads === 'ready' && (redis === 'ready' || redis === 'disabled');
-  return { healthy, database, redis, uploads };
+    database === 'ready' &&
+    schema === 'ready' &&
+    uploads === 'ready' &&
+    (redis === 'ready' || redis === 'disabled');
+  return { healthy, database, schema, redis, uploads };
 }
 
 /**
  * The only health endpoints (issue #124 X0):
- * - `/health`: dependency status with build identity, 200 when PostgreSQL, uploads and Redis
- *   (when enabled) work, else 503. Container health checks use it.
+ * - `/health`: dependency status with build identity, 200 when PostgreSQL (with the schema
+ *   applied), uploads and Redis (when enabled) work, else 503. Container health checks use it.
  * - `/ready`: whether this instance should receive traffic: the same dependencies, and not
  *   shutting down. Minimal body, for load balancers and orchestrators.
  */
@@ -88,13 +103,14 @@ export function registerOperationalRoutes(app: Express, storage: Pick<DBStorage,
   });
 
   app.get('/health', async (_req, res) => {
-    const { healthy, database, redis, uploads } = await checkDependencies(storage);
+    const { healthy, database, schema, redis, uploads } = await checkDependencies(storage);
 
     res.status(healthy ? 200 : 503).json({
       status: healthy ? 'healthy' : 'degraded',
       service: 'papyr-us',
       ...getBuildIdentity(),
       database,
+      schema,
       redis,
       uploads,
       ai: isAIAvailable() ? 'ready' : 'optional',
@@ -106,9 +122,9 @@ export function registerOperationalRoutes(app: Express, storage: Pick<DBStorage,
     if (draining) {
       return res.status(503).json({ status: 'not_ready', reason: 'shutting_down' });
     }
-    const { healthy, database, redis, uploads } = await checkDependencies(storage);
+    const { healthy, database, schema, redis, uploads } = await checkDependencies(storage);
     if (!healthy) {
-      return res.status(503).json({ status: 'not_ready', database, redis, uploads });
+      return res.status(503).json({ status: 'not_ready', database, schema, redis, uploads });
     }
     return res.json({ status: 'ready' });
   });
