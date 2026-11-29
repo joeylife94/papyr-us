@@ -1,6 +1,8 @@
+import crypto from 'crypto';
 import promClient from 'prom-client';
 import type { Express, Request, Response, NextFunction } from 'express';
 import logger from './logger.js';
+import { config } from '../config.js';
 
 // Create a Registry
 const register = new promClient.Registry();
@@ -173,12 +175,78 @@ export async function metricsEndpoint(_req: Request, res: Response): Promise<voi
   }
 }
 
+/** Shortest METRICS_TOKEN served in production; `openssl rand -hex 32` gives 64 characters. */
+export const MIN_METRICS_TOKEN_LENGTH = 32;
+
+export interface MetricsAccess {
+  /** METRICS_ENABLED: false serves no /metrics at all. */
+  enabled: boolean;
+  /** In production /metrics needs the bearer token; elsewhere it stays open. */
+  production: boolean;
+  /** METRICS_TOKEN: the bearer token a production scraper must send. */
+  token: string | undefined;
+}
+
+function sha256(value: string): Buffer {
+  return crypto.createHash('sha256').update(value).digest();
+}
+
+/** Whether the request carries `Authorization: Bearer <token>`, compared in constant time. */
+function carriesMetricsToken(req: Request, token: string): boolean {
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(req.get('authorization') ?? '');
+  return match !== null && crypto.timingSafeEqual(sha256(match[1]), sha256(token));
+}
+
 /**
- * Setup metrics endpoint
+ * Setup metrics endpoint.
+ *
+ * Outside production /metrics is open, as before. In production (NODE_ENV=production) it holds
+ * process, route and traffic details, so it is served only to a scraper that sends
+ * `Authorization: Bearer <METRICS_TOKEN>`; without a token of at least
+ * MIN_METRICS_TOKEN_LENGTH characters the endpoint answers 404.
  */
-export function setupMetrics(app: Express): void {
-  app.get('/metrics', metricsEndpoint);
-  logger.info('Prometheus metrics endpoint enabled at /metrics');
+export function setupMetrics(
+  app: Express,
+  access: MetricsAccess = {
+    enabled: config.metricsEnabled,
+    production: config.isProduction,
+    token: process.env.METRICS_TOKEN,
+  }
+): void {
+  if (!access.enabled) {
+    logger.info('Prometheus metrics endpoint disabled (METRICS_ENABLED=false)');
+    return;
+  }
+
+  if (!access.production) {
+    app.get('/metrics', metricsEndpoint);
+    logger.info('Prometheus metrics endpoint enabled at /metrics');
+    return;
+  }
+
+  const token = (access.token ?? '').trim();
+  if (token.length < MIN_METRICS_TOKEN_LENGTH) {
+    // Answered here so the path does not fall through to the single-page app's index.html.
+    app.get('/metrics', (_req, res) => {
+      res.status(404).json({ error: 'Not found' });
+    });
+    logger.warn(
+      `Prometheus metrics endpoint not served: in production /metrics needs METRICS_TOKEN of at ` +
+        `least ${MIN_METRICS_TOKEN_LENGTH} characters (${token === '' ? 'not set' : 'too short'}). ` +
+        'Generate one with: openssl rand -hex 32'
+    );
+    return;
+  }
+
+  app.get('/metrics', (req, res) => {
+    if (!carriesMetricsToken(req, token)) {
+      res.set('WWW-Authenticate', 'Bearer realm="metrics"');
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    void metricsEndpoint(req, res);
+  });
+  logger.info('Prometheus metrics endpoint enabled at /metrics (bearer token required)');
 }
 
 // ==================== Metric Helpers ====================
