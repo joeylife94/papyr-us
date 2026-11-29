@@ -28,7 +28,7 @@
 | **실시간**    | Socket.IO 4.8.1 (transport) + Yjs 13.6.27 (CRDT)                 |
 | **AI**        | OpenAI SDK 5.6.0 (GPT-4o), RAG 파이프라인                        |
 | **테스트**    | Vitest 3.2.4 (유닛), Playwright 1.54.2 (E2E)                     |
-| **배포**      | Docker, Render.com, Vercel (프론트 전용)                         |
+| **배포**      | Docker Compose (빠른 시작), Firebat (Compose 기반 자체 호스팅)   |
 
 ---
 
@@ -174,7 +174,7 @@ Docker를 선호한다면: `docker-compose up --build`
 
 | 문서                                                       | 설명                              |
 | ---------------------------------------------------------- | --------------------------------- |
-| [render-deployment-guide.md](./render-deployment-guide.md) | Render.com 배포 가이드            |
+| [FIREBAT_DEPLOYMENT.md](./FIREBAT_DEPLOYMENT.md)           | Firebat(Compose) 운영 배포        |
 | [ubuntu-deployment-guide.md](./ubuntu-deployment-guide.md) | Ubuntu 서버 직접 배포             |
 | [monitoring-guide.md](./monitoring-guide.md)               | Sentry, Prometheus, Winston, 백업 |
 | [sso-guide.md](./sso-guide.md)                             | 이메일·Google·GitHub 로그인       |

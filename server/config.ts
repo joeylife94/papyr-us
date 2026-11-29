@@ -16,14 +16,45 @@ export function isDeployedEnvironment(): boolean {
   );
 }
 
+/**
+ * Values this repository has published as JWT_SECRET examples, templates or fallbacks. A
+ * deployment that kept one of them signs tokens with a secret anyone can read, so anyone could
+ * mint a session for any account.
+ */
+const PUBLISHED_JWT_SECRETS = new Set([
+  'your-default-secret',
+  'your-jwt-secret-change-in-production',
+  'your-secret-key-here-change-in-production',
+  'dev-only-secret-do-not-use-in-production',
+  '__JWT_SECRET__',
+]);
+
+/** HS256 wants a key of at least 256 bits (RFC 7518 §3.2); 32 characters is the floor here. */
+export const MIN_PRODUCTION_JWT_SECRET_LENGTH = 32;
+
+/** Why a JWT_SECRET must not be used in production, or null when it may. */
+export function productionJwtSecretProblem(secret: string | undefined): string | null {
+  const value = (secret ?? '').trim();
+  const hint = 'Generate one with: openssl rand -hex 32';
+  if (value === '') return `JWT_SECRET must be set in production. ${hint}`;
+  if (PUBLISHED_JWT_SECRETS.has(value)) {
+    return `JWT_SECRET is an example value published in this repository. ${hint}`;
+  }
+  if (value.length < MIN_PRODUCTION_JWT_SECRET_LENGTH) {
+    return `JWT_SECRET must be at least ${MIN_PRODUCTION_JWT_SECRET_LENGTH} characters in production. ${hint}`;
+  }
+  return null;
+}
+
 // Security validation for production environment
 function validateProductionConfig() {
   const isProduction = process.env.NODE_ENV === 'production';
   const errors: string[] = [];
 
   if (isProduction) {
-    if (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'your-default-secret') {
-      errors.push('JWT_SECRET must be set to a secure random value in production');
+    const jwtSecretProblem = productionJwtSecretProblem(process.env.JWT_SECRET);
+    if (jwtSecretProblem) {
+      errors.push(jwtSecretProblem);
     }
     if (!process.env.DATABASE_URL) {
       errors.push('DATABASE_URL must be set in production');

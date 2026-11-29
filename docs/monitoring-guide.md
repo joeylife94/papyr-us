@@ -57,6 +57,26 @@ Sentry.setUser({ id: userId, email: userEmail });
 GET /metrics
 ```
 
+| 환경                                   | 접근                                                                    |
+| -------------------------------------- | ----------------------------------------------------------------------- |
+| 개발·테스트 (`NODE_ENV≠production`)    | 인증 없이 열림                                                          |
+| 운영 (`NODE_ENV=production`)           | `Authorization: Bearer <METRICS_TOKEN>`가 있어야 200, 없거나 틀리면 401 |
+| 운영, `METRICS_TOKEN` 미설정·32자 미만 | 404 (엔드포인트를 제공하지 않음, 서버 로그에 경고)                      |
+| `METRICS_ENABLED=false`                | 어느 환경에서도 제공하지 않음                                           |
+
+토큰은 쿼리 문자열로 받지 않습니다(접근 로그에 남기 때문). Prometheus 스크랩 설정 예:
+
+```yaml
+scrape_configs:
+  - job_name: papyr-us
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/papyr-us-metrics-token
+    static_configs:
+      - targets: ['papyr-us:5001']
+```
+
 ### 수집 메트릭
 
 | 메트릭                          | 타입      | 설명                  |
@@ -71,9 +91,13 @@ GET /metrics
 ### 환경 변수
 
 ```env
-ENABLE_PROMETHEUS=true
-PROMETHEUS_PREFIX=papyrus_
+# 기본값 true. false면 /metrics를 제공하지 않습니다.
+METRICS_ENABLED=true
+# 운영에서 필수(32자 이상). 생성: openssl rand -hex 32
+METRICS_TOKEN=
 ```
+
+메트릭 이름에는 `papyrus_` 접두사가 붙습니다(`server/services/metrics.ts`).
 
 ### Grafana 대시보드 쿼리 예시
 
