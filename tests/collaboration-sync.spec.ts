@@ -6,13 +6,18 @@ import {
 } from './e2e-helpers';
 
 // Realtime (Yjs) collaboration is feature-flagged off by default. Run this spec against a
-// server started with FEATURE_COLLABORATION=true; otherwise it is skipped.
+// server started with FEATURE_COLLABORATION=true; in CI it fails if the flag is off, and
+// locally it is skipped.
 test('two editors share edits in real time and the save keeps them', async ({
   browser,
   request,
 }) => {
   const flags = await (await request.get('/api/features')).json();
-  test.skip(!flags.FEATURE_COLLABORATION, 'FEATURE_COLLABORATION is disabled on this server');
+  if (process.env.CI) {
+    expect(flags.FEATURE_COLLABORATION).toBe(true);
+  } else {
+    test.skip(!flags.FEATURE_COLLABORATION, 'FEATURE_COLLABORATION is disabled on this server');
+  }
 
   const user = await registerTestUser(request, 'collab');
   const api = await createAuthenticatedApiContext(user.email, user.password);
