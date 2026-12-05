@@ -214,6 +214,10 @@ export function setupMetrics(
   }
 ): void {
   if (!access.enabled) {
+    // Answered here so the path does not fall through to the single-page app's index.html.
+    app.get('/metrics', (_req, res) => {
+      res.status(404).json({ error: 'Not found' });
+    });
     logger.info('Prometheus metrics endpoint disabled (METRICS_ENABLED=false)');
     return;
   }
