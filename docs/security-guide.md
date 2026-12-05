@@ -114,12 +114,12 @@ Global Admin → Team Owner → Team Admin → Team Member → Page Viewer
 
 서버 시작 시 자동 검증 (`validateProductionConfig`):
 
-| 항목                    | 프로덕션 필수 조건 |
-| ----------------------- | ------------------ |
-| `JWT_SECRET`            | 기본값 사용 불가   |
-| `DATABASE_URL`          | 필수 설정          |
-| `LOCAL_DEV_UNSAFE_CORS` | `true` 사용 금지   |
-| `COLLAB_REQUIRE_AUTH`   | `0` 사용 금지      |
+| 항목                    | 프로덕션 필수 조건                 |
+| ----------------------- | ---------------------------------- |
+| `JWT_SECRET`            | 32자 이상, 저장소 예시값 사용 불가 |
+| `DATABASE_URL`          | 필수 설정                          |
+| `LOCAL_DEV_UNSAFE_CORS` | `true` 사용 금지                   |
+| `COLLAB_REQUIRE_AUTH`   | `0` 사용 금지                      |
 
 배포 환경 (Render, Railway, Vercel 등)에서도 위험한 설정 차단.
 

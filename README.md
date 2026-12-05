@@ -36,13 +36,13 @@ and was squash-merged as:
 
 All required final gates completed successfully on the accepted candidate:
 
-| Gate | Run | Result |
-| --- | ---: | --- |
-| v1.0 Proof Package | `32543737366` | PASS |
-| Dependency Security Reachability | `32543737396` | PASS |
-| CI | `32543737424` | PASS |
-| 7-Layer Test Architecture | `32543737388` | PASS |
-| Firebat Deployment Gate | `32543737372` | PASS |
+| Gate                             |           Run | Result |
+| -------------------------------- | ------------: | ------ |
+| v1.0 Proof Package               | `32543737366` | PASS   |
+| Dependency Security Reachability | `32543737396` | PASS   |
+| CI                               | `32543737424` | PASS   |
+| 7-Layer Test Architecture        | `32543737388` | PASS   |
+| Firebat Deployment Gate          | `32543737372` | PASS   |
 
 The proof workflow generated a fresh artifact containing:
 
@@ -123,15 +123,24 @@ Technology presence is not, by itself, a production-readiness claim; accepted be
 
 ## Local execution
 
-Copy the repository environment template and use the repository's Docker/Compose path for local/integration execution:
+Copy the repository environment template, give it a JWT secret, and start the Docker Compose stack:
 
 ```bash
 git clone https://github.com/joeylife94/papyr-us.git
 cd papyr-us
 cp .env.example .env
 
+# Required: the app runs with NODE_ENV=production in Compose and refuses to start with an
+# empty, example or shorter-than-32-character JWT_SECRET.
+sed -i.bak "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env && rm .env.bak
+# Recommended: list your own account's email in ADMIN_EMAILS to get the admin panel.
+
 docker compose up --build -d
 ```
+
+`docker compose up` starts PostgreSQL and Redis, runs the one-shot `migrate` service (the same schema synchronization as the Firebat deployment), and starts the app only after it succeeds. Open <http://localhost:5001> and register an account. `/health` reports `"status":"healthy"` once the database, its schema, uploads and Redis are ready. The session cookies are `Secure` in production mode, so use `localhost` or put HTTPS in front of the app.
+
+In production mode `/metrics` is served only to a scraper that sends `Authorization: Bearer <METRICS_TOKEN>` (see `.env.example` and [`docs/monitoring-guide.md`](docs/monitoring-guide.md)).
 
 Local values in `.env` must be treated as local/integration configuration. Do not reuse development credentials or placeholders as production secrets.
 
@@ -166,7 +175,11 @@ Historical screenshots, archived guidance, old Playwright output, or code presen
 
 ## Current status
 
-Phase 0–4 implementation / verification / Proof Packaging are complete. The accepted implementation and Proof candidate is now at the **Human Review** closure gate. Automatic Phase 5 expansion is deferred unless Human Review identifies one concrete required acceptance gap.
+The v1.0 Proof (Phase 0–4) and the D1 small-team handoff are accepted and frozen as evidence.
+
+`main` has moved on since then: the B · Graphite UI (#101), in-place editing with a page tree and page links (#103), linked-notes features (#111), Markdown-faithful documents with vault export/import and inline databases (#113), phase 3 of the [Notion + Obsidian map](docs/design/notion-obsidian-destination.md) (#133–#137), and the first two phases of enterprise readiness (#124: platform admin accounts, organizations as the tenant boundary). This work is merged with per-PR evidence and green CI, but it is **not** repackaged as buyer-facing Proof, so the claim boundary and non-claims above still apply.
+
+Enterprise readiness (#124) is in progress; organization management, SSO, audit trail, provisioning and scale-out are not built yet. The latest checkpoint is [`docs/checkpoints/2026-11-11-checkpoint-1.md`](docs/checkpoints/2026-11-11-checkpoint-1.md).
 
 For the authoritative current state, use [`PAPYR_US_MASTER.md`](PAPYR_US_MASTER.md).
 

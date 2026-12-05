@@ -34,11 +34,15 @@ afterEach(async () => {
   resetShutdownState();
 });
 
-function createApp(query: () => Promise<unknown>) {
+function createApp(query: (sql?: string) => Promise<unknown>) {
   const app = express();
   registerOperationalRoutes(app, { pool: { query } } as any);
   return app;
 }
+
+// A reachable database whose schema sync has run, and one where it has not.
+const migrated = async () => ({ rows: [{ schema_ready: true }] });
+const unmigrated = async () => ({ rows: [{ schema_ready: false }] });
 
 describe('operational endpoints', () => {
   it('reports build identity through /version', async () => {
@@ -54,14 +58,13 @@ describe('operational endpoints', () => {
   });
 
   it('reports ready dependencies through /health', async () => {
-    const response = await request(createApp(async () => ({ rows: [{ '?column?': 1 }] }))).get(
-      '/health'
-    );
+    const response = await request(createApp(migrated)).get('/health');
 
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
       status: 'healthy',
       database: 'ready',
+      schema: 'ready',
       redis: 'ready',
       uploads: 'ready',
       ai: 'optional',
@@ -80,8 +83,34 @@ describe('operational endpoints', () => {
     expect(response.body.database).toBe('degraded');
   });
 
+  it('is degraded when PostgreSQL answers but the schema sync has not run', async () => {
+    const response = await request(createApp(unmigrated)).get('/health');
+
+    expect(response.status).toBe(503);
+    expect(response.body).toMatchObject({
+      status: 'degraded',
+      database: 'ready',
+      schema: 'missing',
+    });
+  });
+
+  it('checks for the tables every request path needs, through the search path', async () => {
+    const seen: string[] = [];
+    await request(
+      createApp(async (sql?: string) => {
+        seen.push(String(sql));
+        return { rows: [{ schema_ready: true }] };
+      })
+    ).get('/health');
+
+    expect(seen).toHaveLength(1);
+    for (const table of ['users', 'organizations', 'teams', 'wiki_pages']) {
+      expect(seen[0]).toContain(`to_regclass('${table}') IS NOT NULL`);
+    }
+  });
+
   it('reports a ready instance through /ready with a minimal body', async () => {
-    const response = await request(createApp(async () => ({ rows: [] }))).get('/ready');
+    const response = await request(createApp(migrated)).get('/ready');
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ status: 'ready' });
@@ -98,8 +127,19 @@ describe('operational endpoints', () => {
     expect(response.body).toMatchObject({ status: 'not_ready', database: 'degraded' });
   });
 
+  it('is not ready while the schema is missing, so no traffic reaches an unmigrated database', async () => {
+    const response = await request(createApp(unmigrated)).get('/ready');
+
+    expect(response.status).toBe(503);
+    expect(response.body).toMatchObject({
+      status: 'not_ready',
+      database: 'ready',
+      schema: 'missing',
+    });
+  });
+
   it('stops taking traffic once shutdown starts, while /health still reports dependencies', async () => {
-    const app = createApp(async () => ({ rows: [] }));
+    const app = createApp(migrated);
     markShuttingDown();
 
     const ready = await request(app).get('/ready');

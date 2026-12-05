@@ -8,11 +8,16 @@ RUN apk upgrade --no-cache
 # Set working directory
 WORKDIR /app
 
-# Copy package files
-COPY package*.json ./
+# Git hooks are for contributors' clones; the image has no .git for husky to install into.
+ENV HUSKY=0
 
-# Install all dependencies (including dev dependencies for build)
-RUN npm install --legacy-peer-deps
+# Copy package files
+COPY package.json package-lock.json ./
+
+# Install exactly what package-lock.json pins (including dev dependencies for the build).
+# npm ci fails instead of silently resolving new versions when package.json and the lockfile
+# disagree, so every image build installs the same dependency tree as CI.
+RUN npm ci --legacy-peer-deps
 
 # Copy source code
 COPY . .
@@ -27,7 +32,13 @@ RUN npm prune --omit=dev --legacy-peer-deps \
     && rm -rf /usr/local/lib/node_modules/npm \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx
 
-ENV PORT=5001
+# Build identity reported by /version and /health (docker-compose.yml passes these through).
+ARG APP_VERSION=local
+ARG GIT_REVISION=unknown
+
+ENV PORT=5001 \
+    APP_VERSION=${APP_VERSION} \
+    GIT_REVISION=${GIT_REVISION}
 
 # Expose port
 EXPOSE 5001
