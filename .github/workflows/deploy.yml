@@ -17,8 +17,6 @@ on:
         options:
           - staging
           - production
-  release:
-    types: [published]
 
 env:
   NODE_VERSION: '22'
@@ -27,7 +25,7 @@ jobs:
   # ==================== Database Migration ====================
   migrate:
     runs-on: ubuntu-24.04
-    if: github.event.inputs.environment == 'production' || github.event_name == 'release'
+    if: github.event.inputs.environment == 'production'
     environment: production
     steps:
       - name: Checkout repository
@@ -57,7 +55,7 @@ jobs:
           # the NOT NULL organization columns (issue #124 X1a).
           npm run db:fts:prepare
           npm run db:orgs:prepare
-          npm run db:push
+          npm run db:push -- --force
           npm run db:fts
 
   # ==================== Post-Deploy Verification ====================

@@ -5,15 +5,19 @@ services:
     env_file:
       - .env
     environment:
-      POSTGRES_USER: ${DATABASE_USER}
-      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
-      POSTGRES_DB: ${DATABASE_NAME}
+      POSTGRES_USER: ${DATABASE_USER:-${POSTGRES_USER:-papyrus_user}}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-papyrus_password_2024}}
+      POSTGRES_DB: ${DATABASE_NAME:-${POSTGRES_DB:-papyrus_db}}
     ports:
       - '5433:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${DATABASE_USER} -d ${DATABASE_NAME}']
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${DATABASE_USER:-${POSTGRES_USER:-papyrus_user}} -d ${DATABASE_NAME:-${POSTGRES_DB:-papyrus_db}}',
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -46,7 +50,7 @@ services:
       dockerfile: Dockerfile.firebat
       target: migrate
     environment:
-      DATABASE_URL: postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@db:5432/${DATABASE_NAME}
+      DATABASE_URL: postgresql://${DATABASE_USER:-${POSTGRES_USER:-papyrus_user}}:${DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-papyrus_password_2024}}@db:5432/${DATABASE_NAME:-${POSTGRES_DB:-papyrus_db}}
     depends_on:
       db:
         condition: service_healthy
@@ -66,7 +70,7 @@ services:
     environment:
       - NODE_ENV=production
       # Override DATABASE_URL for Docker internal network (env_file uses localhost)
-      - DATABASE_URL=postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@db:5432/${DATABASE_NAME}
+      - DATABASE_URL=postgresql://${DATABASE_USER:-${POSTGRES_USER:-papyrus_user}}:${DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-papyrus_password_2024}}@db:5432/${DATABASE_NAME:-${POSTGRES_DB:-papyrus_db}}
       # Connect to Redis when redis profile is active
       - REDIS_URL=redis://redis:6379
     depends_on:
@@ -78,8 +82,9 @@ services:
         condition: service_completed_successfully
     volumes:
       - ./logs:/app/logs
+      - uploadsdata:/app/server/uploads
     healthcheck:
-      test: ['CMD', 'wget', '-q', '--spider', 'http://localhost:5001/health']
+      test: ['CMD', 'wget', '-q', '--spider', 'http://127.0.0.1:5001/health']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -93,9 +98,9 @@ services:
     environment:
       PGHOST: db
       PGPORT: 5432
-      PGUSER: ${DATABASE_USER}
-      PGPASSWORD: ${DATABASE_PASSWORD}
-      PGDATABASE: ${DATABASE_NAME}
+      PGUSER: ${DATABASE_USER:-${POSTGRES_USER:-papyrus_user}}
+      PGPASSWORD: ${DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-papyrus_password_2024}}
+      PGDATABASE: ${DATABASE_NAME:-${POSTGRES_DB:-papyrus_db}}
     depends_on:
       db:
         condition: service_healthy
@@ -116,3 +121,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  uploadsdata:

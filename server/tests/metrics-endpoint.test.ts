@@ -93,10 +93,15 @@ describe('/metrics in production', () => {
 });
 
 describe('METRICS_ENABLED=false', () => {
-  it.each([true, false])('serves no metrics (production: %s)', async (isProduction) => {
-    const res = await request(appWith({ enabled: false, production: isProduction, token: TOKEN }))
-      .get('/metrics')
-      .set('Authorization', `Bearer ${TOKEN}`);
-    expect(res.text).not.toContain('papyrus_');
-  });
+  it.each([true, false])(
+    'answers 404 and serves no metrics (production: %s)',
+    async (isProduction) => {
+      const res = await request(appWith({ enabled: false, production: isProduction, token: TOKEN }))
+        .get('/metrics')
+        .set('Authorization', `Bearer ${TOKEN}`);
+      expect(res.status).toBe(404);
+      expect(res.text).not.toContain('papyrus_');
+      expect(res.text).not.toContain('<title>spa</title>');
+    }
+  );
 });
