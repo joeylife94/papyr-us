@@ -44,6 +44,16 @@ const JOIN_REFUSALS = new Set([
   'INVALID_DOCUMENT_ID',
 ]);
 const SAVE_TIMEOUT_MS = 15_000;
+const RESEND_BASE_MS = 1000;
+const RESEND_MAX_MS = 30_000;
+/** Refusals of an update that sending it again cannot change. */
+const FINAL_REFUSALS = new Set(['not-allowed', 'too-large']);
+
+/** Unconfirmed body text left behind: what the document holds, and what the server last had. */
+export interface UnsavedBody {
+  blocks: Block[];
+  confirmed: Block[];
+}
 
 /** Edits that were not applied; `cause` when the server's document did not replace a held one. */
 export type OfflineChanges = BlockChanges & { cause?: 'changed-meanwhile' };
@@ -131,6 +141,13 @@ export class YjsSession {
   private sent = 0;
   private received = 0;
   private offline = false;
+  // An update the server answered it did not apply, and the resend that is due for it
+  private lost = false;
+  private resendTimer: ReturnType<typeof setTimeout> | undefined;
+  private resends = 0;
+  // The body as this browser and the server last agreed on it
+  private confirmed: Block[] = [];
+  private saveSequence = 0;
   // Saves run one at a time: the server's answer does not say which request it is for
   private saving: Promise<void> = Promise.resolve();
 
@@ -164,6 +181,7 @@ export class YjsSession {
     s.off('yjs:update', this.onServerUpdate);
     s.off('yjs:error', this.onServerError);
     s.off('yjs:stored', this.onServerStored);
+    this.stopResend();
     this.detachDoc?.();
     this.doc?.destroy();
     this.doc = null;
@@ -172,7 +190,34 @@ export class YjsSession {
 
   /** Whether closing now would lose something: a change the server has not said it received. */
   get hasUnreceived(): boolean {
-    return this.doc !== null && (this.offline || this.received < this.sent);
+    return this.doc !== null && (this.offline || this.lost || this.received < this.sent);
+  }
+
+  /** Remembers the body while nothing of this browser's is missing from the server. */
+  private confirm() {
+    if (this.doc && !this.hasUnreceived) this.confirmed = readBlocks(this.doc);
+  }
+
+  private stopResend() {
+    clearTimeout(this.resendTimer);
+    this.resendTimer = undefined;
+  }
+
+  /**
+   * The server did not apply an update. Joining again sends what the server lacks, after a pause
+   * that grows while it keeps refusing.
+   */
+  private resendLater(reason: string | undefined) {
+    this.lost = true;
+    if (reason && FINAL_REFUSALS.has(reason)) return;
+    if (this.resendTimer !== undefined) return;
+    const delay = Math.min(RESEND_BASE_MS * 2 ** this.resends, RESEND_MAX_MS);
+    this.resends += 1;
+    this.resendTimer = setTimeout(() => {
+      this.resendTimer = undefined;
+      // Without a connection the next one joins anyway
+      if (this.socket.connected) this.join();
+    }, delay);
   }
 
   private sendUpdate(update: Uint8Array) {
@@ -180,8 +225,14 @@ export class YjsSession {
     this.socket.emit(
       'yjs:update',
       { documentId: this.options.documentId, update: bytesToBase64(update) },
-      () => {
+      (answer?: { ok?: boolean; reason?: string }) => {
         this.received = Math.max(this.received, sequence);
+        if (answer?.ok === false) {
+          this.resendLater(answer.reason);
+          return;
+        }
+        if (!this.lost) this.resends = 0;
+        this.confirm();
       }
     );
   }
@@ -264,6 +315,7 @@ export class YjsSession {
     if (!this.doc || !this.synced || !this.socket.connected || !this.canEdit) {
       return Promise.reject(new Error('Not connected'));
     }
+    const requestId = `save-${(this.saveSequence += 1)}-${Date.now().toString(36)}`;
     return new Promise<void>((resolve, reject) => {
       const done = (error?: Error) => {
         clearTimeout(timeout);
@@ -271,7 +323,9 @@ export class YjsSession {
         if (error) reject(error);
         else resolve();
       };
-      const onSaved = (data: { success: boolean; error?: string }) => {
+      const onSaved = (data: { success: boolean; error?: string; requestId?: string }) => {
+        // The late answer to an earlier request
+        if (data.requestId !== undefined && data.requestId !== requestId) return;
         if (data.success) this.options.onStored?.();
         done(data.success ? undefined : new Error(data.error || 'Save failed'));
       };
@@ -280,22 +334,25 @@ export class YjsSession {
       this.socket.emit('yjs:save', {
         documentId: this.options.documentId,
         pageId: this.options.pageId,
+        requestId,
       });
     });
   }
 
   /**
-   * The page is being left: one save of what the person changed. Resolves with the blocks when
-   * the server did not confirm it, so that they can be kept another way, else with null.
+   * The page is being left: one save of what the person changed. Resolves with the body when the
+   * server does not have it (no connection, or updates it has not received), so that it can be
+   * kept another way, else with null: what the server received is the server's to save.
    */
-  async leave(timeoutMs = 5000): Promise<Block[] | null> {
+  async leave(timeoutMs = 5000): Promise<UnsavedBody | null> {
     if (!this.doc || !this.edited) return null;
     const blocks = readBlocks(this.doc);
     try {
       await this.save(timeoutMs);
       return null;
     } catch {
-      return blocks;
+      if (this.socket.connected && !this.hasUnreceived) return null;
+      return { blocks, confirmed: this.confirmed };
     }
   }
 
@@ -317,6 +374,7 @@ export class YjsSession {
     this.synced = false;
     this.joining = false;
     this.held = [];
+    this.stopResend();
     this.status();
   };
 
@@ -352,6 +410,7 @@ export class YjsSession {
         // What was sent before is either in the server's state or part of what it lacks
         this.received = this.sent;
         this.offline = false;
+        this.lost = false;
         // An update with nothing in it is two bytes long
         if (missing.byteLength > 2 && this.canEdit) this.sendUpdate(missing);
       } else {
@@ -374,6 +433,8 @@ export class YjsSession {
         }
         this.received = this.sent;
         this.offline = false;
+        this.lost = false;
+        this.confirmed = readBlocks(this.doc);
         if (lost) this.options.onOfflineChanges?.(lost);
       }
       this.epoch = data.epoch;
@@ -381,6 +442,7 @@ export class YjsSession {
       this.synced = true;
       if (restBody) this.carryOver(restBody);
       this.baseline = readBlocks(this.doc!);
+      this.confirm();
       this.status({ userCount: data.userCount });
       this.options.onLog?.('Document initialized', {
         documentId: this.options.documentId,
@@ -406,6 +468,8 @@ export class YjsSession {
     }
     const changes = changesSince(seen[0], mine);
     if (changes) this.options.onOfflineChanges?.({ ...changes, cause: 'changed-meanwhile' });
+    // The stored page may hold what the person saved before joining: the document is stored again
+    void this.save().catch(() => undefined);
   }
 
   private dropDocument() {
@@ -422,7 +486,10 @@ export class YjsSession {
     this.refused = null;
     this.edited = false;
     this.offline = false;
+    this.lost = false;
     this.received = this.sent;
+    this.confirmed = [];
+    this.stopResend();
     this.held = [];
     this.status();
     this.options.onDropped?.(unsaved);
@@ -462,6 +529,7 @@ export class YjsSession {
       // composition ended without the release path being told (a removed or unfocused field).
       this.flushHeld();
       this.applyFromServer(update);
+      this.confirm();
       this.options.onLog?.('Applied remote update');
     } catch (error) {
       console.error('[Yjs] Failed to apply update:', error);

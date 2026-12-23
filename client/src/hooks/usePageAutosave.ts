@@ -80,6 +80,7 @@ export function usePageAutosave(
       releaseBody: controller.releaseBody.bind(controller),
       discardBody: controller.discardBody.bind(controller),
       keepBody: controller.keepBody.bind(controller),
+      adoptStored: controller.adoptStored.bind(controller),
       keepMine: controller.keepMine.bind(controller),
       loadLatest: controller.loadLatest.bind(controller),
     }),

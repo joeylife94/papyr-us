@@ -67,8 +67,11 @@ async function control(page: Page): Promise<Link> {
 
 async function setup(browser: Browser, request: Parameters<typeof registerTestUser>[0]) {
   const flags = await (await request.get('/api/features')).json();
-  if (process.env.CI) expect(flags.FEATURE_COLLABORATION).toBe(true);
-  else test.skip(!flags.FEATURE_COLLABORATION, 'FEATURE_COLLABORATION is disabled on this server');
+  test.skip(
+    !process.env.CI && !flags.FEATURE_COLLABORATION,
+    'FEATURE_COLLABORATION is disabled on this server'
+  );
+  expect(flags.FEATURE_COLLABORATION).toBe(true);
 
   const user = await registerTestUser(request, 'body-save');
   const api = await createAuthenticatedApiContext(user.email, user.password);
@@ -274,6 +277,95 @@ test('leaving a page while disconnected keeps what was typed', async ({ browser,
     await expect.poll(t.stored, { timeout: 20_000 }).toBe('typed just before leaving');
     expect(t.restBodies).toHaveLength(1);
     expect(t.restBodies[0]).toHaveProperty('baseRevision');
+  } finally {
+    await t.close();
+  }
+});
+
+/** A page stored once by the document, then typed into with the connection down. */
+async function typedOfflineAfterASave(t: Awaited<ReturnType<typeof setup>>) {
+  await t.open();
+  await t.joined();
+  await field(t.page, 0).fill('saved first');
+  await expect.poll(t.stored, { timeout: 20_000 }).toBe('saved first');
+  t.link.down = true;
+  await t.link.drop();
+  await expect(t.page.getByText('Yjs 연결 끊김')).toBeVisible();
+  await field(t.page, 0).fill('saved first, then typed offline');
+}
+
+const leaveByBreadcrumb = (page: Page) =>
+  page.getByRole('navigation', { name: '문서 경로' }).getByRole('link').click();
+
+test('leaving while disconnected, after an earlier save, stores the typed text', async ({
+  browser,
+  request,
+}) => {
+  const t = await setup(browser, request);
+  try {
+    await typedOfflineAfterASave(t);
+    await leaveByBreadcrumb(t.page);
+    await expect.poll(t.stored, { timeout: 20_000 }).toBe('saved first, then typed offline');
+  } finally {
+    await t.close();
+  }
+});
+
+test('leaving while disconnected a page someone else changed keeps the text in its history', async ({
+  browser,
+  request,
+}) => {
+  const t = await setup(browser, request);
+  try {
+    await typedOfflineAfterASave(t);
+    const other = await t.api.put(`/api/pages/${t.pageId}/autosave`, {
+      data: {
+        blocks: [
+          { id: 'b1', type: 'paragraph', content: 'changed elsewhere', properties: {}, order: 0 },
+        ],
+      },
+    });
+    expect(other.status()).toBe(200);
+    await leaveByBreadcrumb(t.page);
+
+    await expect(
+      t.page.getByText('편집 내용을 문서 기록에 보관했습니다', { exact: true })
+    ).toBeVisible({ timeout: 20_000 });
+    expect(await t.stored()).toBe('changed elsewhere');
+    const listed = await (await t.api.get(`/api/pages/${t.pageId}/versions`)).json();
+    const texts = await Promise.all(
+      listed.map(async ({ id }: { id: number }) => {
+        const version = await t.api.get(`/api/pages/${t.pageId}/versions/${id}`);
+        return (await version.json()).content;
+      })
+    );
+    expect(texts).toContain('saved first, then typed offline');
+    await t.page.getByRole('link', { name: '문서 기록 보기' }).click();
+    await expect(t.page.getByRole('navigation', { name: '버전 목록' })).toBeVisible();
+  } finally {
+    await t.close();
+  }
+});
+
+test('a dropped document whose stored page cannot be read saves the screen over REST', async ({
+  browser,
+  request,
+}) => {
+  const t = await setup(browser, request);
+  try {
+    await t.open();
+    await t.joined();
+    await t.page.route(
+      (url) => url.pathname === `/api/pages/${t.pageId}`,
+      (route) => (route.request().method() === 'GET' ? route.abort() : route.continue())
+    );
+    t.link.down = true;
+    await t.link.drop();
+    await expect(t.page.getByText('Yjs 연결 끊김')).toBeVisible();
+    await field(t.page, 0).fill('typed before the document was dropped');
+    t.link.outdated = true;
+    t.link.down = false;
+    await expect.poll(t.stored, { timeout: 30_000 }).toBe('typed before the document was dropped');
   } finally {
     await t.close();
   }

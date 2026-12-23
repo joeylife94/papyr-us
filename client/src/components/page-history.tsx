@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { formatDistanceToNow, format } from 'date-fns';
 import { ko } from 'date-fns/locale';
@@ -69,6 +70,8 @@ export function PageHistory({
 }: PageHistoryProps) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -92,6 +95,21 @@ export function PageHistory({
       setSelectedId(versions[0].id);
     }
   }, [versions, selectedId]);
+
+  // A link to the page's history (`?history=1`) opens it once
+  const linked = searchParams.has('history');
+  useEffect(() => {
+    if (!linked) return;
+    setOpen(true);
+    void refetchVersions();
+    setSearchParams(
+      (params) => {
+        params.delete('history');
+        return params;
+      },
+      { replace: true }
+    );
+  }, [linked, refetchVersions, setSearchParams]);
 
   const selected = versions.find((v) => v.id === selectedId) ?? null;
 
@@ -144,7 +162,13 @@ export function PageHistory({
   return (
     <>
       {/* Autosave can add versions while the page is open, so reload the list on every open. */}
-      <Sheet onOpenChange={(open) => open && void refetchVersions()}>
+      <Sheet
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (next) void refetchVersions();
+        }}
+      >
         <SheetTrigger asChild>
           <Button variant="outline" size="sm" className="gap-2">
             <History className="h-4 w-4" />

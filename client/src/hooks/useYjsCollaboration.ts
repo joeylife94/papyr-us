@@ -11,7 +11,7 @@ import {
   type BlockPatch,
 } from '@shared/yjs-blocks';
 import { isComposing, watchComposition } from '@/lib/collab-text';
-import { YjsSession, type OfflineChanges } from '@/lib/yjs-session';
+import { YjsSession, type OfflineChanges, type UnsavedBody } from '@/lib/yjs-session';
 import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
 import type { SubtreeMove } from '@/lib/block-order';
 import { normalizeBlockTree } from '@shared/block-tree';
@@ -33,8 +33,8 @@ export interface RealtimeBodyOwner {
   onStatus: (status: { owns: boolean; synced: boolean }) => void;
   takeOver: () => RestBody | null;
   onDropped: (unsaved: OfflineChanges | null) => void;
-  /** The page was left and the server did not confirm storing these blocks. */
-  onLeftUnsaved: (blocks: Block[]) => void;
+  /** The page was left and the server does not have this body. */
+  onLeftUnsaved: (left: UnsavedBody) => void;
   /** The server stored the document. */
   onStored: () => void;
 }

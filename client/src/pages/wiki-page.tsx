@@ -8,6 +8,8 @@ import { TableOfContents } from '@/components/layout/table-of-contents';
 import { Comments, openThreadsOf, usePageComments } from '@/components/wiki/comments';
 import { PageShareControl } from '@/components/permissions/page-share-control';
 import { useToast } from '@/hooks/use-toast';
+import { ToastAction } from '@/components/ui/toast';
+import type { UnsavedBody } from '@/lib/yjs-session';
 import { useAuth } from '@/hooks/useAuth';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useCollaboration } from '@/hooks/useCollaboration';
@@ -608,6 +610,7 @@ function EditablePageBody({
 }: EditableBodyProps) {
   const queryClient = useQueryClient();
   const { flags } = useFeatureFlags();
+  const { toast } = useToast();
   const [title, setTitle] = useState(page.title);
   // The title field is uncontrolled; when the page's title is taken over from elsewhere, this
   // tells it to show the new text (and how often that happened).
@@ -694,6 +697,7 @@ function EditablePageBody({
     releaseBody,
     discardBody,
     keepBody,
+    adoptStored,
   } = usePageAutosave(page.id, {
     // Saves name the revision this editor loaded (WP1); with realtime collaboration on, the
     // collaboration server saves the page itself and a client's base would always be stale.
@@ -762,15 +766,37 @@ function EditablePageBody({
       void readStoredPage().then((stored) => {
         handingBackRef.current = false;
         if (!stored) {
+          // What is on screen, the typing during the read included, goes over REST
           setUnsavedChanges(unsaved);
+          const mine = blocksRef.current;
+          restBodyRef.current = recordRestBody(null, mine, mine);
+          queue({ blocks: mine });
           return;
         }
         const latest = normalizeBlockTree(initialBlocksFor(stored));
         setUnsavedChanges(changesSince(latest, blocksRef.current));
-        if (!sameBody(latest, blocksRef.current)) adoptFields(stored, ['blocks']);
+        adoptStored(stored, sameBody(latest, blocksRef.current) ? ['blocks'] : []);
       });
     },
-    onLeftUnsaved: (left: Block[]) => void keepBody(left),
+    onLeftUnsaved: ({ blocks: left, confirmed }: UnsavedBody) => {
+      void keepBody(left, confirmed).then((outcome) => {
+        if (outcome === 'kept') {
+          void queryClient.invalidateQueries({ queryKey: [`/api/pages/${page.id}/versions`] });
+          toast({
+            title: '편집 내용을 문서 기록에 보관했습니다',
+            description:
+              '그사이 문서가 바뀌어 덮어쓰지 않았습니다. 저장하지 못한 편집은 버전 기록에 있습니다.',
+            action: (
+              <ToastAction altText="문서 기록 보기" asChild>
+                <Link to={`/page/${page.slug}?history=1`}>문서 기록 보기</Link>
+              </ToastAction>
+            ),
+          });
+        } else if (outcome === 'failed') {
+          toast({ title: '마지막 편집을 저장하지 못했습니다', variant: 'destructive' });
+        }
+      });
+    },
     onStored: refreshLists,
   };
 

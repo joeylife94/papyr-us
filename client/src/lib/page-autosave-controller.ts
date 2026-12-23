@@ -1,5 +1,7 @@
 import type { Block, PageCover, WikiPage } from '@shared/schema';
 import { jsonEqual } from '@shared/json-equal';
+import { sameBody } from './body-handover';
+import { initialBlocksFor } from './page-content';
 
 /**
  * The autosave state machine of one open page (issue #103 E2, WP1), kept apart from React so it
@@ -93,7 +95,10 @@ export interface AutosaveOptions {
   pageId: number;
   /** The page as the editor loaded it (from a fresh read). */
   page?: Pick<PageWithRevision, 'revision' | 'fieldRevisions'>;
-  /** Whether saves name their base revision (off while realtime collaboration saves the page). */
+  /**
+   * Whether every save names its base revision. Off while realtime collaboration is on: the
+   * collaboration server saves the body, so only a save that carries the body names one.
+   */
   guarded?: boolean;
   fetchImpl?: typeof fetch;
 }
@@ -203,14 +208,12 @@ export class AutosaveController {
   private mounted = true;
   // A realtime document saves the body: a body save that fails here is not sent again
   private bodyElsewhere = false;
-  private readonly loadedRevision: string | undefined;
   private inFlight: Promise<void> | null = null;
 
   constructor(options: AutosaveOptions) {
     this.pageId = options.pageId;
     this.guarded = options.guarded ?? true;
     this.base = options.page?.revision;
-    this.loadedRevision = options.page?.revision;
     this.known = options.page?.fieldRevisions;
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   }
@@ -273,12 +276,22 @@ export class AutosaveController {
   }
 
   /**
-   * A realtime document now saves the body. What is pending of it is sent once, now; a failure
-   * does not send it again, because the document holds it.
+   * A realtime document now saves the body: what is pending of it is not sent, because the
+   * document takes it or hands it back. A body save already under way is not sent again.
    */
   releaseBody() {
     this.bodyElsewhere = true;
-    return this.send(false);
+    this.discardBody();
+    const open = this.snapshot.conflict;
+    if (!open) return;
+    const fields = open.fields.filter((field) => field !== 'blocks');
+    if (fields.length > 0) {
+      const mine = open.mine.filter((field) => field !== 'blocks');
+      this.set({ conflict: { ...open, fields, mine } });
+      return;
+    }
+    this.set({ conflict: null, status: this.hasPending ? 'pending' : 'idle' });
+    if (this.hasPending) void this.send(false);
   }
 
   /** Drop the unsent body: something else decides what the stored body becomes. */
@@ -292,20 +305,46 @@ export class AutosaveController {
   }
 
   /**
-   * Keep a body the realtime server did not confirm storing. It is written only if the page still
-   * is as the editor opened it; otherwise the server refuses and keeps the text as a version.
+   * The stored page was read again after a realtime document was dropped: show the fields that
+   * changed (none that wait to be saved, nor `keep`) and base the next saves on it.
    */
-  async keepBody(blocks: Block[]) {
-    if (!this.loadedRevision) return;
+  adoptStored(page: PageWithRevision, keep: PageField[] = []) {
+    const skip = new Set<string>([...Object.keys(this.pending), ...keep]);
+    this.handlers.adopt?.(
+      page,
+      changedSince(this.known, page).filter((field) => !skip.has(field))
+    );
+    this.base = page.revision;
+    this.known = page.fieldRevisions;
+  }
+
+  /**
+   * Keep a body the realtime server does not have. The page is read again: if it still holds what
+   * the server last had from this editor, nobody changed it since and the body is written on that
+   * revision. Otherwise the save names a base that is refused, and the server keeps the text as a
+   * version ('kept').
+   */
+  async keepBody(
+    blocks: Block[],
+    confirmed: Block[]
+  ): Promise<'stored' | 'written' | 'kept' | 'failed'> {
     try {
-      await this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
+      const read = await this.fetchImpl(`/api/pages/${this.pageId}`, { credentials: 'include' });
+      if (!read.ok) return 'failed';
+      const page: PageWithRevision = await read.json();
+      const stored = initialBlocksFor(page);
+      if (sameBody(stored, blocks)) return 'stored';
+      const unchanged = sameBody(stored, confirmed) && page.revision;
+      const res = await this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ blocks, baseRevision: this.loadedRevision }),
+        body: JSON.stringify({ blocks, baseRevision: unchanged || 'unconfirmed' }),
         credentials: 'include',
       });
+      if (res.status === 409) return 'kept';
+      return res.ok ? 'written' : 'failed';
     } catch {
-      // Nothing more can be done from here.
+      return 'failed';
     }
   }
 
@@ -355,8 +394,13 @@ export class AutosaveController {
     this.inFlight = null;
   }
 
+  /** Whether a save of `body` names its base revision. */
+  private names(body: AutosavePatch) {
+    return this.guarded || body.blocks !== undefined;
+  }
+
   private request(body: AutosavePatch, keepalive: boolean) {
-    const base = this.guarded ? this.base : undefined;
+    const base = this.names(body) ? this.base : undefined;
     return this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -378,8 +422,16 @@ export class AutosaveController {
       }
       if (!res.ok) throw new Error(`autosave ${res.status}`);
       const result = await res.json();
-      if (typeof result.revision === 'string') this.base = result.revision;
-      if (result.fieldRevisions) this.known = result.fieldRevisions;
+      if (this.names(body)) {
+        if (typeof result.revision === 'string') this.base = result.revision;
+        if (result.fieldRevisions) this.known = result.fieldRevisions;
+      } else if (result.fieldRevisions) {
+        // Saved without a base: the answer also covers changes this editor has not seen, so only
+        // what was written here becomes known
+        const written = Object.keys(body) as PageField[];
+        this.known = { ...this.known };
+        for (const field of written) this.known[field] = result.fieldRevisions[field];
+      }
       this.failures = 0;
       this.autoRebases = 0;
       this.set({ savedAt: new Date(), status: this.hasPending ? 'pending' : 'saved' });
@@ -435,11 +487,20 @@ export class AutosaveController {
     const merged: AutosavePatch = { ...body, ...this.pending };
     this.failures = 0;
     this.clearTimers();
+    if (this.bodyElsewhere) {
+      delete merged.blocks;
+      if (Object.keys(merged).length === 0) {
+        this.pending = {};
+        this.hasPending = false;
+        this.set({ status: 'idle' });
+        return;
+      }
+    }
     const decision = decideRefusal({
       known: this.known,
       page,
       patch: merged,
-      writing: this.writingNow(),
+      writing: this.writingNow().filter((field) => !(this.bodyElsewhere && field === 'blocks')),
       canRebase: this.autoRebases < 1,
     });
     if (decision.kind === 'rebase') {

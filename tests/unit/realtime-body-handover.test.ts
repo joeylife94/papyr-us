@@ -30,8 +30,8 @@ class FakeSocket {
     this.handlers.get(event)?.delete(handler);
     return this;
   }
-  acks: Array<() => void> = [];
-  emit(event: string, payload?: unknown, ack?: () => void) {
+  acks: Array<(answer?: any) => void> = [];
+  emit(event: string, payload?: unknown, ack?: (answer?: any) => void) {
     this.emitted.push([event, payload]);
     if (ack) this.acks.push(ack);
     return this;
@@ -127,6 +127,12 @@ describe('REST edits made before the document arrived', () => {
     expect(socket.sent('yjs:update')).toHaveLength(0);
   });
 
+  it('after a hand-back the server is asked to store the document', async () => {
+    const { socket, init } = setup({ takeOver: () => held }, [block('b1', 'Someone else')]);
+    init();
+    await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
+  });
+
   it('are not asked for again while the session holds its document', () => {
     const takeOver = vi.fn(() => null);
     const { socket, init } = setup({ takeOver });
@@ -210,52 +216,174 @@ describe('asking the server to store the document', () => {
     offline.init();
     offline.socket.drop();
     updateBlock(offline.session.doc!, 'b1', { content: 'Typed offline' });
-    expect((await offline.session.leave())?.[0].content).toBe('Typed offline');
+    const left2 = await offline.session.leave();
+    expect(left2?.blocks[0].content).toBe('Typed offline');
+    expect(left2?.confirmed[0].content).toBe('Base');
+  });
+
+  it('leaving returns nothing when a refused save holds only received updates', async () => {
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Typed' });
+    socket.acks[0]({ ok: true });
+    const left = session.leave();
+    await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
+    socket.receive('yjs:saved', { success: false, error: 'Save skipped' });
+    await expect(left).resolves.toBeNull();
+  });
+
+  it('an answer to another request confirms nothing', async () => {
+    const { socket, session, init } = setup();
+    init();
+    const done = vi.fn();
+    void session.save().then(done);
+    await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
+    const { requestId } = socket.sent('yjs:save')[0][1];
+    socket.receive('yjs:saved', { success: true, requestId: 'an earlier one' });
+    await Promise.resolve();
+    expect(done).not.toHaveBeenCalled();
+    socket.receive('yjs:saved', { success: true, requestId });
+    await vi.waitFor(() => expect(done).toHaveBeenCalled());
+  });
+});
+
+describe('an update the server did not apply', () => {
+  it('stays unreceived, and the session joins again after a pause to send it', () => {
+    vi.useFakeTimers();
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Dropped' });
+    socket.acks[0]({ ok: false, reason: 'rate-limited' } as any);
+    updateBlock(session.doc!, 'b1', { content: 'Dropped, then more' });
+    socket.acks[1]({ ok: true } as any);
+    expect(session.hasUnreceived).toBe(true);
+    expect(socket.sent('yjs:join')).toHaveLength(1);
+    vi.advanceTimersByTime(1000);
+    expect(socket.sent('yjs:join')).toHaveLength(2);
+    // The server still has neither: both go again
+    init();
+    expect(socket.sent('yjs:update')).toHaveLength(3);
+    socket.acks.at(-1)!({ ok: true } as any);
+    expect(session.hasUnreceived).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it('is not sent again when the right to edit is what refused it', () => {
+    vi.useFakeTimers();
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Refused' });
+    socket.acks[0]({ ok: false, reason: 'not-allowed' } as any);
+    vi.advanceTimersByTime(60_000);
+    expect(socket.sent('yjs:join')).toHaveLength(1);
+    expect(session.hasUnreceived).toBe(true);
+    vi.useRealTimers();
   });
 });
 
 describe('the REST autosave hands the body over', () => {
   const answer = (status: number, body: unknown = {}) =>
     new Response(JSON.stringify(body), { status });
-  const bodies = (fetchImpl: ReturnType<typeof vi.fn>) =>
-    fetchImpl.mock.calls.map(([, init]) => JSON.parse(init.body as string));
-
-  it('sends the pending body once, and a failed send is not repeated', async () => {
-    const fetchImpl = vi.fn(async () => answer(500));
-    const controller = new AutosaveController({
+  const sent = (fetchImpl: ReturnType<typeof vi.fn>) =>
+    fetchImpl.mock.calls.flatMap(([, init]) =>
+      init?.body ? [JSON.parse(init.body as string)] : []
+    );
+  const opened = {
+    revision: 'opened',
+    fieldRevisions: { title: 't1', blocks: 'b1' },
+  };
+  /** A controller as the page has it with realtime collaboration on. */
+  const controllerFor = (fetchImpl: ReturnType<typeof vi.fn>) =>
+    new AutosaveController({
       pageId: 1,
+      page: opened,
       guarded: false,
       fetchImpl: fetchImpl as any,
     });
-    controller.setMounted(false);
+
+  it('does not send the pending body, only the other fields', async () => {
+    const fetchImpl = vi.fn(async () => answer(200));
+    const controller = controllerFor(fetchImpl);
     controller.queue({ title: 'T', blocks: [block('b1', 'Typed')] });
-    await controller.releaseBody();
+    controller.releaseBody();
     await controller.flush();
-    expect(bodies(fetchImpl)).toEqual([
-      { title: 'T', blocks: [block('b1', 'Typed')] },
+    expect(sent(fetchImpl)).toEqual([{ title: 'T' }]);
+  });
+
+  it('does not repeat a body save that fails after the document took over', async () => {
+    let fail!: (response: Response) => void;
+    const fetchImpl = vi.fn(async () => new Promise<Response>((resolve) => (fail = resolve)));
+    const controller = controllerFor(fetchImpl);
+    controller.setMounted(false);
+    controller.queue({ blocks: [block('b1', 'Typed')] });
+    const sending = controller.flush();
+    controller.releaseBody();
+    fail(answer(500));
+    await sending;
+    await controller.flush();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().status).toBe('idle');
+  });
+
+  it('names a base for a body save, and keeps it across saves that name none', async () => {
+    const fetchImpl = vi.fn(async () =>
+      answer(200, { revision: 'later', fieldRevisions: { title: 't2', blocks: 'b9' } })
+    );
+    const controller = controllerFor(fetchImpl);
+    controller.queue({ title: 'T' });
+    await controller.flush();
+    controller.queue({ blocks: [block('b1', 'Typed')] });
+    await controller.flush();
+    expect(sent(fetchImpl)).toEqual([
       { title: 'T' },
+      { blocks: [block('b1', 'Typed')], baseRevision: 'opened' },
     ]);
   });
 
-  it('discards an unsent body and keeps the other fields', async () => {
+  it('takes the stored page read after a drop as the base of the next save', async () => {
     const fetchImpl = vi.fn(async () => answer(200));
-    const controller = new AutosaveController({ pageId: 1, fetchImpl: fetchImpl as any });
-    controller.queue({ title: 'T', blocks: [] });
-    controller.discardBody();
+    const controller = controllerFor(fetchImpl);
+    const adopt = vi.fn();
+    controller.handlers = { adopt };
+    const stored = { revision: 'now', fieldRevisions: { title: 't2', blocks: 'b2' } } as any;
+    controller.adoptStored(stored, ['blocks']);
+    expect(adopt).toHaveBeenCalledWith(stored, expect.not.arrayContaining(['blocks']));
+    controller.queue({ blocks: [] });
     await controller.flush();
-    expect(bodies(fetchImpl)).toEqual([{ title: 'T' }]);
+    expect(sent(fetchImpl)).toEqual([{ blocks: [], baseRevision: 'now' }]);
   });
 
-  it('keeps an unconfirmed body on the revision the page was opened with', async () => {
-    const fetchImpl = vi.fn(async () => answer(200));
-    const controller = new AutosaveController({
-      pageId: 1,
-      page: { revision: 'opened', fieldRevisions: {} },
-      guarded: false,
-      fetchImpl: fetchImpl as any,
-    });
-    await controller.keepBody([block('b1', 'Kept')]);
-    expect(bodies(fetchImpl)).toEqual([{ blocks: [block('b1', 'Kept')], baseRevision: 'opened' }]);
+  /** `keepBody` against a page that stores `stored` and refuses any base but its own. */
+  async function keep(stored: string) {
+    const page = { id: 1, revision: 'current', blocks: [block('b1', stored)], content: stored };
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === 'PUT'
+        ? answer(JSON.parse(init.body as string).baseRevision === 'current' ? 200 : 409)
+        : answer(200, page)
+    );
+    const outcome = await controllerFor(fetchImpl as any).keepBody(
+      [block('b1', 'typed offline')],
+      [block('b1', 'last received')]
+    );
+    return { outcome, sent: sent(fetchImpl as any) };
+  }
+
+  it('writes a left body on the current revision when nobody changed the page', async () => {
+    const { outcome, sent } = await keep('last received');
+    expect(outcome).toBe('written');
+    expect(sent).toEqual([{ blocks: [block('b1', 'typed offline')], baseRevision: 'current' }]);
+  });
+
+  it('has a left body kept as a version when the page changed', async () => {
+    const { outcome, sent } = await keep('someone else');
+    expect(outcome).toBe('kept');
+    expect(sent[0].baseRevision).not.toBe('current');
+  });
+
+  it('writes nothing when the page already holds the left body', async () => {
+    const { outcome, sent } = await keep('typed offline');
+    expect(outcome).toBe('stored');
+    expect(sent).toEqual([]);
   });
 });
 
