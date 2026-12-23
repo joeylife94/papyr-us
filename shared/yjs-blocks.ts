@@ -8,7 +8,7 @@
  * - `blockMaps`: a `Y.Map` from block id to that block's `Y.Map`;
  * - a block's map holds `id` and `type` (plain values), `content` (a `Y.Text`), `properties` (a
  *   `Y.Map` of plain JSON values, so edits to different properties merge) and any other stored
- *   field (`children`, `parentId`, ...) as a plain value under its own key.
+ *   field (`indent`, `children`, `parentId`, ...) as a plain value under its own key.
  *
  * Order and content are separate so that a move only touches the order: an edit made to a block
  * while someone else moves it survives, and a block keeps one identity for its whole life.
@@ -29,6 +29,7 @@
  */
 import * as Y from 'yjs';
 import type { Block } from './schema.js';
+import { blockIndent } from './block-tree.js';
 import { jsonEqual } from './json-equal.js';
 
 /** Bumped when the shape above changes; clients and servers of different versions refuse each other. */
@@ -357,14 +358,36 @@ export function deleteBlock(doc: Y.Doc, id: string): boolean {
 
 /** Moves the block `id` so that it shows at `to` in the list without it. False if nothing moved. */
 export function moveBlock(doc: Y.Doc, id: string, to: number): boolean {
+  return moveBlocks(doc, [id], to);
+}
+
+/**
+ * Moves the blocks `ids` together, in the order given, so that the first of them shows at `to` in
+ * the list without them. False if nothing moved.
+ */
+export function moveBlocks(doc: Y.Doc, ids: string[], to: number): boolean {
   const visible = visibleBlockIds(doc);
-  const from = visible.indexOf(id);
-  if (from === -1) return false;
-  const target = Math.max(0, Math.min(to, visible.length - 1));
-  if (target === from) return false;
+  const moving = new Set(ids.filter((id) => visible.includes(id)));
+  if (moving.size === 0) return false;
+  const rest = visible.filter((id) => !moving.has(id));
+  const target = Math.max(0, Math.min(to, rest.length));
+  const next = [...rest.slice(0, target), ...Array.from(moving), ...rest.slice(target)];
+  if (next.every((id, at) => id === visible[at])) return false;
   doc.transact(() => {
-    removeFromOrder(doc, id);
-    blockOrder(doc).insert(rawIndexForVisible(doc, target), [id]);
+    for (const id of Array.from(moving)) removeFromOrder(doc, id);
+    blockOrder(doc).insert(rawIndexForVisible(doc, target), Array.from(moving));
+  }, LOCAL_ORIGIN);
+  return true;
+}
+
+/** Sets the nesting level of the block `id` (absent at 0). False when nothing changes. */
+export function setBlockIndent(doc: Y.Doc, id: string, level: number): boolean {
+  const map = blockMaps(doc).get(id);
+  if (!(map instanceof Y.Map)) return false;
+  if (level > 0 ? map.get('indent') === level : !map.has('indent')) return false;
+  doc.transact(() => {
+    if (level > 0) map.set('indent', level);
+    else map.delete('indent');
   }, LOCAL_ORIGIN);
   return true;
 }
@@ -419,6 +442,7 @@ export function changesSince(baseline: Block[], current: Block[]): OfflineChange
       old !== undefined &&
       old.type === block.type &&
       old.content === block.content &&
+      blockIndent(old) === blockIndent(block) &&
       jsonEqual(old.properties ?? {}, block.properties ?? {});
     if (!same) blocks.push({ id: block.id, type: block.type, text: recoverableText(block, old) });
   }

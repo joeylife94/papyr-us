@@ -8,11 +8,13 @@ import {
   updateBlock as updateBlockIn,
   insertBlock as insertBlockIn,
   deleteBlock as deleteBlockIn,
-  moveBlock as moveBlockIn,
   type BlockPatch,
 } from '@shared/yjs-blocks';
 import { isComposing, watchComposition } from '@/lib/collab-text';
 import { YjsSession, type OfflineChanges } from '@/lib/yjs-session';
+import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
+import type { SubtreeMove } from '@/lib/block-order';
+import { normalizeBlockTree } from '@shared/block-tree';
 
 export interface User {
   id: string;
@@ -192,7 +194,9 @@ export function useYjsCollaboration({
       documentId,
       pageId,
       composition: { isComposing },
-      onBlocksChange: (blocks, origin) => {
+      onBlocksChange: (stored, origin) => {
+        // Nesting is shown as the server will store it: indent clamped, parentId recomputed.
+        const blocks = normalizeBlockTree(stored);
         // A change from elsewhere is rendered before anything else can happen, so the next
         // keystroke is always made against the text on screen. The person's own edits render
         // with the event that made them.
@@ -303,10 +307,17 @@ export function useYjsCollaboration({
     return doc ? deleteBlockIn(doc, blockId) : false;
   }, []);
 
-  // Move a block (issue #103 E3) as one change; `to` is its index in the resulting list.
-  const moveBlock = useCallback((blockId: string, to: number) => {
+  // Move a block together with the blocks nested under it (WP11) as one change.
+  const moveBlocks = useCallback((move: SubtreeMove) => {
     const doc = editable();
-    return doc ? moveBlockIn(doc, blockId, to) : false;
+    return doc ? moveBlockRange(doc, move) : false;
+  }, []);
+
+  // Change the nesting of several blocks at once (WP11): `change` maps the list as it is shown to
+  // a list of the same length; only the levels it changed are written, as one change.
+  const editTree = useCallback((change: (blocks: Block[]) => Block[]) => {
+    const doc = editable();
+    return doc ? editTreeIn(doc, change) : false;
   }, []);
 
   // Update cursor position
@@ -356,7 +367,8 @@ export function useYjsCollaboration({
     insertBlock,
     updateBlock,
     deleteBlock,
-    moveBlock,
+    moveBlocks,
+    editTree,
     updateCursor,
     saveToDatabase,
   };
