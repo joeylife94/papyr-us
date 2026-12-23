@@ -8,7 +8,7 @@ import React, {
   useRef,
 } from 'react';
 import type { SaveState } from '@/lib/yjs-session';
-import { takeHandedBack } from '@/lib/unsent-edits';
+import { joinChanges, takeHandedBack } from '@/lib/unsent-edits';
 import { Block, BlockType, blockTypes } from '@shared/schema';
 import { HeadingBlock } from './heading-block';
 import { ParagraphBlock } from './paragraph-block';
@@ -101,10 +101,8 @@ interface BlockEditorProps {
   onChange: (blocks: Block[], shared?: boolean) => void;
   /** Called when the shared document takes over saving the body, and as its state changes. */
   onSharedSaving?: (saving: SharedSaving | null) => void;
-  /** The shared document had to be given up: the blocks as shown are the page editor's to save. */
-  onSharedGivenUp?: () => void;
-  /** The bodies the page's own autosave sent last. */
-  ownSaves?: () => Block[][];
+  /** The bodies the page's own autosave sent last, and those known to be stored. */
+  ownSaves?: () => { own: Block[][]; stored: Block[][] };
   teamName?: string;
   pageId?: number;
   /** AI actions are allowed on this page (default true: a page being created is the caller's own). */
@@ -142,7 +140,6 @@ export function BlockEditor({
   blocks: blocksProp,
   onChange,
   onSharedSaving,
-  onSharedGivenUp,
   ownSaves,
   teamName,
   pageId,
@@ -287,7 +284,7 @@ export function BlockEditor({
     userName,
     enabled: collaborationEnabled && useYjs,
     onBlocksChange: (next) => onChange(next, true),
-    earlyEdits: () => ({ from: openedWith.current, to: blocks, own: ownSaves?.() }),
+    earlyEdits: () => ({ from: openedWith.current, to: blocks, ...ownSaves?.() }),
     onUsersChange: (users) => {
       console.log('[Yjs] Users changed:', users);
     },
@@ -297,14 +294,16 @@ export function BlockEditor({
     onError: (error) => {
       console.error('[Yjs] Collaboration error:', error);
     },
-    onOfflineChanges: setOfflineChanges,
+    // What was handed back earlier and not dismissed stays listed
+    onOfflineChanges: (changes) =>
+      setOfflineChanges((before) => (before ? joinChanges(before, changes) : changes)),
   });
   // Edits go to the shared document as soon as this browser holds one, also while the connection
   // is down: they merge when it returns, or are handed back (offlineChanges) if the server has
   // rebuilt the document meanwhile. Before the first sync there is nothing to merge into.
   const sharedDoc = useYjs && yjsCollaboration.hasDocument;
 
-  const { saveState, flushSaved, hasUnsent, gaveUp } = yjsCollaboration;
+  const { saveState, flushSaved, hasUnsent } = yjsCollaboration;
   const onSharedSavingRef = useRef(onSharedSaving);
   onSharedSavingRef.current = onSharedSaving;
   useLayoutEffect(() => {
@@ -312,11 +311,6 @@ export function BlockEditor({
       sharedDoc ? { state: saveState, flush: flushSaved, hasUnsent } : null
     );
   }, [sharedDoc, saveState, flushSaved, hasUnsent]);
-  const onSharedGivenUpRef = useRef(onSharedGivenUp);
-  onSharedGivenUpRef.current = onSharedGivenUp;
-  useLayoutEffect(() => {
-    if (gaveUp) onSharedGivenUpRef.current?.();
-  }, [gaveUp]);
 
   // The caret after the person's edit of this block's text, so a repeated text is edited at the
   // caret (see diffText).

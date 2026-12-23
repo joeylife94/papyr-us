@@ -190,6 +190,7 @@ export class AutosaveController {
   private hasPending = false;
   private elsewhere = new Set<PageField>();
   private sentBodies: Block[][] = [];
+  private storedBodies: Block[][] = [];
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private maxTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -321,9 +322,9 @@ export class AutosaveController {
     return known;
   }
 
-  /** The bodies this editor sent last: the stored page may read as any of them. */
-  sentBlocks(): Block[][] {
-    return this.sentBodies;
+  /** The bodies this editor sent last (the page may read as any of them), and those stored. */
+  sentBlocks(): { own: Block[][]; stored: Block[][] } {
+    return { own: this.sentBodies, stored: this.storedBodies };
   }
 
   private withoutElsewhere(patch: AutosavePatch): AutosavePatch {
@@ -406,6 +407,7 @@ export class AutosaveController {
       }
       if (!res.ok) throw new Error(`autosave ${res.status}`);
       const result = await res.json();
+      if (body.blocks) this.storedBodies = [...this.storedBodies, body.blocks].slice(-3);
       if (typeof result.revision === 'string') this.base = result.revision;
       if (result.fieldRevisions) this.known = result.fieldRevisions;
       this.failures = 0;

@@ -10,6 +10,13 @@ import type { OfflineChanges, YjsSession } from './yjs-session';
 const leaving = new Map<YjsSession, Socket>();
 const handedBack = new Map<number, OfflineChanges>();
 
+export function joinChanges(first: OfflineChanges, then: OfflineChanges): OfflineChanges {
+  return {
+    blocks: [...first.blocks, ...then.blocks],
+    removed: first.removed + then.removed,
+  };
+}
+
 const warnBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
 
 function finish(session: YjsSession): void {
@@ -25,10 +32,7 @@ export function leaveSession(session: YjsSession, socket: Socket, pageId: number
   session.leave({
     onHandBack: (changes) => {
       const before = handedBack.get(pageId);
-      handedBack.set(pageId, {
-        blocks: [...(before?.blocks ?? []), ...changes.blocks],
-        removed: (before?.removed ?? 0) + changes.removed,
-      });
+      handedBack.set(pageId, before ? joinChanges(before, changes) : changes);
       toast({
         title: '저장하지 못한 글이 있습니다',
         description: '그 페이지를 이 탭에서 다시 열면 확인하고 복사할 수 있습니다.',

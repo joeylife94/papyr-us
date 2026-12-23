@@ -17,6 +17,7 @@ import {
   type SaveState,
   type SessionOptions,
 } from '@/lib/yjs-session';
+import { refreshSession } from '@/lib/http';
 import { leaveSession } from '@/lib/unsent-edits';
 import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
 import type { SubtreeMove } from '@/lib/block-order';
@@ -53,8 +54,6 @@ interface YjsCollaborationState {
   isSynced: boolean;
   /** A shared document exists in this browser (it stays after a disconnect, edits go to it). */
   hasDocument: boolean;
-  /** The document can no longer be shared: the page editor saves the body from here on. */
-  gaveUp: boolean;
   /** Where this browser's edits are (see YjsSession). */
   saveState: SaveState;
   users: User[];
@@ -108,7 +107,6 @@ export function useYjsCollaboration({
     userCount: 0,
     isSynced: false,
     hasDocument: false,
-    gaveUp: false,
     saveState: 'idle',
     users: [],
   });
@@ -157,7 +155,6 @@ export function useYjsCollaboration({
               userCount: 0,
               isSynced: false,
               hasDocument: false,
-              gaveUp: false,
               saveState: 'idle',
               users: [],
             }
@@ -227,17 +224,18 @@ export function useYjsCollaboration({
         // A change from elsewhere is rendered before anything else can happen, so the next
         // keystroke is always made against the text on screen. The person's own edits render
         // with the event that made them.
-        if (origin === 'local') callbacksRef.current.onBlocksChange(blocks);
+        // (Text typed before the document arrived is merged while it is not in use yet: rendered
+        // at once too.)
+        if (origin === 'local' && shownDocument) callbacksRef.current.onBlocksChange(blocks);
         else flushSync(() => callbacksRef.current.onBlocksChange(blocks));
       },
-      onStatus: ({ connected, synced, hasDocument, gaveUp, userCount }) => {
+      onStatus: ({ connected, synced, hasDocument, userCount }) => {
         const show = () =>
           setState((prev) => ({
             ...prev,
             isConnected: connected,
             isSynced: synced,
             hasDocument,
-            gaveUp,
             userCount: userCount ?? prev.userCount,
           }));
         // Who saves the body changes with `hasDocument`: rendered at once, so that no keystroke
@@ -251,6 +249,7 @@ export function useYjsCollaboration({
       onOfflineChanges: (changes) => callbacksRef.current.onOfflineChanges?.(changes),
       onSaveState: (saveState) => setState((prev) => ({ ...prev, saveState })),
       earlyEdits: () => callbacksRef.current.earlyEdits?.() ?? null,
+      refreshAuth: refreshSession,
       onError: (message) => {
         console.error('[Yjs] Server error:', message);
         callbacksRef.current.onError?.(message);

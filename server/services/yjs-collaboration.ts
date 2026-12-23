@@ -784,6 +784,8 @@ export class YjsCollaborationManager {
     if (!page) return 0;
     const blocks = blocksForPage(page);
     for (const doc of docs) {
+      // A browser whose edits are not stored keeps them for its person before they are replaced
+      this.namespace.to(doc.documentId).emit('yjs:replacing');
       seedBlocks(doc.ydoc, blocks, RELOAD_ORIGIN);
       doc.dirty = false;
       doc.storedEdits = doc.edits;
@@ -1152,7 +1154,9 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
         // Send current state to new client
         const stateVector = Y.encodeStateAsUpdate(ydoc);
-        if (stateVector.byteLength > cfg.maxUpdateBytes) {
+        // Someone who already holds the document comes back whatever its size, or what they typed
+        // could never be saved
+        if (stateVector.byteLength > cfg.maxUpdateBytes && (data as any).holds !== true) {
           yjsManager!.leaveDocument(socket);
           socket.emit('yjs:error', {
             message: 'Document is too large for realtime collaboration',

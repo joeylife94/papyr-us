@@ -4,7 +4,7 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '1.10'
+version: '1.11'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v1.10**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.11**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -976,13 +976,54 @@ Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt b
 
 ### Not Verified
 
-- a real process restart in a browser (Playwright owns the server process; the socket tests rebuild the document instead);
+- a real process restart in a browser (Playwright owns the server process; the socket tests rebuild the document instead): done in §26;
 - the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
 
 ### Known limits
 
-- The browser still saves blocks through REST while a realtime session is synced, so during active typing the stored state can trail the page; a restart then starts documents over, as before.
+- ~~The browser still saves blocks through REST while a realtime session is synced~~: closed in §26.
 - A page whose fresh state is over half the realtime limit never keeps its identity across a rebuild.
 - The hand-back of refused edits compares with what the person last saw, so it can also list blocks others changed meanwhile.
 - Older, unchanged: `unloadDoc` does not re-check for a join during its final save; a realtime save landing right after a version restore can overwrite it; a viewer can join a trashed page while its document is loaded.
+- Documents are still held in one process (no cross-process sharing).
+
+## 26. One Writer for the Body During Realtime Editing (2026-12-23)
+
+### Changed
+
+A check with a real process restart and two real browsers showed that §25 was not enough: both browsers also saved the body through REST, so the page no longer matched the stored state, documents started over and offline edits did not merge. While a browser holds the shared document, the collaboration server is now the only writer of the body; the browser's autosave keeps title, tags, folder, icon and cover. With `FEATURE_COLLABORATION` off (the default) nothing changes.
+
+| Area             | What exists now                                                                                                                                                                                                                          |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status           | updates are numbered and answered, the server says up to which edit the page is stored, and the editor says "저장됨" only then; edits that wait in the browser or are refused are shown as not saved and closing the tab warns           |
+| Server saves     | one at a time per document; an edit waits at most `COLLAB_SAVE_MAX_WAIT_MS`; failed and throttled saves are retried; saved when the last person leaves, before a version restore and on `SIGTERM`; an unsaved document is not unloaded   |
+| Joining          | a failed join is retried with backoff, and a connection the server closed because the sign-in had run out is renewed; text typed before the document arrived is merged into it, or handed back where someone else changed the same block |
+| Leaving          | edits the server does not have yet are still sent after in-app navigation; discarded on sign-out                                                                                                                                         |
+| Another document | when the server comes back with a new epoch, or a version restore replaces the contents, the person's own edits that the page never stored are handed back, not only what was typed offline                                              |
+| Too large        | the connection lets a full-size update through; a larger one is handed back; the size limit of a document applies to opening it, not to coming back to it                                                                                |
+
+Process: tests first; a real-restart script; one independent review of the first version (eleven findings with sequences, most of them reproduced, four of which lost text) and a second pass over the fixes, whose nine further findings were fixed with a failing test each (one timing case and the client-only parts by reasoning).
+
+### Actually Executed
+
+Linux container, local PostgreSQL 16, Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 2944 tests **PASS**; unit — 1194 tests **PASS**; Layer 4 — 639 tests **PASS**;
+- new: `server/tests/yjs-single-writer.socket.test.ts`;
+- browser with `FEATURE_COLLABORATION=true`: `collaboration-sync`, `collaboration-concurrent`, `markdown-shortcuts`, `security-collab-access-revocation` — **PASS**; flag off: `comment-block-threads`, `editor-toggle-indent` — **PASS**;
+- the built server killed and restarted under two browsers (`SIGKILL` after a save, `SIGKILL` before a save, `SIGTERM`): the offline edits of both merge, one shared document afterwards; before this change three of these checks failed.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference;
+- `FEATURE_COLLABORATION=true` in production: it is off there.
+
+### Known limits
+
+- A REST or API write of the body while its document is loaded is overwritten by the next realtime save.
+- An edit made in the moment between the save before a version restore and the restore itself is replaced by the restore and handed back.
+- An editor older than the server's document version cannot save; its unsaved text is handed back and the page must be reloaded.
+- Edits that the server refuses after the person left the page are kept only in that tab, until the page is opened again there.
+- A block comment posted in the same moment as the first change to an imported page's blocks can end up on a neighbouring block (§24, `settleSeededAnchors`): the comment is checked before that change and inserted after it.
 - Documents are still held in one process (no cross-process sharing).

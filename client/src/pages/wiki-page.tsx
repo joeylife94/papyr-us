@@ -831,7 +831,6 @@ function EditablePageBody({
             handOver('blocks', saving !== null);
             setShared(saving);
           }}
-          onSharedGivenUp={() => queue({ blocks: blocksRef.current })}
           ownSaves={sentBlocks}
           onChange={(next, inSharedDocument) => {
             if (emitterEpoch !== bodyEpochRef.current) return;

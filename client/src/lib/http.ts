@@ -24,6 +24,14 @@ async function tryRefreshToken(): Promise<boolean> {
   }
 }
 
+/** Renews the access token once for everyone who asks at the same time. */
+export function refreshSession(): Promise<boolean> {
+  _refreshing ??= tryRefreshToken().finally(() => {
+    _refreshing = null;
+  });
+  return _refreshing;
+}
+
 // Lightweight fetch wrapper: sends cookies automatically and handles 401
 export async function http(input: RequestInfo | URL, init: RequestInit = {}) {
   // Always include credentials so HttpOnly auth cookies are forwarded
@@ -43,12 +51,7 @@ export async function http(input: RequestInfo | URL, init: RequestInit = {}) {
   // "forbidden" (insufficient permissions) and should not force a logout.
   if (res.status === 401 && !isAuthEndpoint) {
     // Attempt to refresh the access token using the cookie before giving up
-    if (!_refreshing) {
-      _refreshing = tryRefreshToken().finally(() => {
-        _refreshing = null;
-      });
-    }
-    const refreshed = await _refreshing;
+    const refreshed = await refreshSession();
 
     if (refreshed) {
       // Retry with the new cookies the server just set

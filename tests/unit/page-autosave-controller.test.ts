@@ -861,9 +861,12 @@ describe('a field saved elsewhere (the body, by the shared document)', () => {
 
   it('is known by the versions this editor sent', async () => {
     const ctl = controller();
-    answers.push(() => savedAnswer('r2'));
+    answers.push(() => Promise.reject(new Error('offline')));
     ctl.queue({ blocks });
     await ctl.flush();
-    expect(ctl.sentBlocks()).toEqual([blocks]);
+    expect(ctl.sentBlocks()).toEqual({ own: [blocks], stored: [] });
+    answers.push(() => savedAnswer('r2'));
+    await ctl.flush();
+    expect(ctl.sentBlocks().stored).toEqual([blocks]);
   });
 });

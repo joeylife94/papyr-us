@@ -43,11 +43,15 @@ export type { OfflineChanges };
  */
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error' | 'refused';
 
-/** The blocks as the page was opened, as they are now, and as this editor's autosave sent them. */
+/**
+ * The blocks as the page was opened, as they are now, as this editor's autosave sent them (the page
+ * may or may not hold those) and, of these, the bodies known to have been stored.
+ */
 export interface EarlyEdits {
   from: Block[];
   to: Block[];
   own?: Block[][];
+  stored?: Block[][];
 }
 
 /**
@@ -68,7 +72,6 @@ export interface SessionOptions {
     connected: boolean;
     synced: boolean;
     hasDocument: boolean;
-    gaveUp: boolean;
     userCount?: number;
   }) => void;
   onOfflineChanges?: (changes: OfflineChanges) => void;
@@ -78,6 +81,8 @@ export interface SessionOptions {
    * back where someone else changed the same block.
    */
   earlyEdits?: () => EarlyEdits | null;
+  /** Renews the sign-in before a connection the server closed is made again. */
+  refreshAuth?: () => Promise<unknown>;
   onError?: (message: string, code?: string) => void;
   onLog?: (message: string, detail?: unknown) => void;
   /** IME composition: server updates are held back while this says true, until `release()`. */
@@ -151,9 +156,13 @@ export class YjsSession {
   private maxUpdateBytes = Infinity;
   private rejoinTimer: ReturnType<typeof setTimeout> | undefined;
   private rejoins = 0;
+  private destroyed = false;
   private onLeft: (() => void) | null = null;
-  /** The document can no longer be shared (it grew too large): the page editor saves the body. */
-  gaveUp = false;
+  // The blocks as last read, and which of them were changed here since `baseline`
+  private seen: Block[] = [];
+  private touched = new Set<string>();
+  // What this browser showed when the server began to replace the document's contents
+  private replaced: { baseline: Block[]; mine: Block[] } | null = null;
 
   constructor(
     private socket: Socket,
@@ -168,6 +177,7 @@ export class YjsSession {
     socket.on('yjs:error', this.onServerError);
     socket.on('yjs:ack', this.onAck);
     socket.on('yjs:stored', this.onStored);
+    socket.on('yjs:replacing', this.onReplacing);
     // Already connected when the session starts: the event has passed
     if (socket.connected) this.onConnect();
   }
@@ -196,8 +206,14 @@ export class YjsSession {
     onDone: () => void;
   }): void {
     this.flushHeld();
-    const { documentId, pageId } = this.options;
-    this.options = { documentId, pageId, onBlocksChange: () => {}, onOfflineChanges: onHandBack };
+    const { documentId, pageId, refreshAuth } = this.options;
+    this.options = {
+      documentId,
+      pageId,
+      refreshAuth,
+      onBlocksChange: () => {},
+      onOfflineChanges: onHandBack,
+    };
     this.onLeft = onDone;
     this.checkLeft();
   }
@@ -205,7 +221,7 @@ export class YjsSession {
   private checkLeft(): void {
     if (!this.onLeft) return;
     if (this.refused) {
-      const lost = changesSince(this.baseline ?? [], this.refused);
+      const lost = this.notHeldBy([], this.baseline ?? [], this.refused);
       if (lost) this.options.onOfflineChanges?.(lost);
     } else if (this.hasUnsent) return;
     const done = this.onLeft;
@@ -214,6 +230,7 @@ export class YjsSession {
   }
 
   destroy(): void {
+    this.destroyed = true;
     const s = this.socket;
     s.off('connect', this.onConnect);
     s.off('disconnect', this.onDisconnect);
@@ -224,6 +241,7 @@ export class YjsSession {
     s.off('yjs:error', this.onServerError);
     s.off('yjs:ack', this.onAck);
     s.off('yjs:stored', this.onStored);
+    s.off('yjs:replacing', this.onReplacing);
     if (this.rejoinTimer) clearTimeout(this.rejoinTimer);
     this.detachDoc?.();
     this.doc?.destroy();
@@ -281,10 +299,16 @@ export class YjsSession {
     if (!this.synced && next === 'saving') next = 'error';
     if (next !== this.saveState) {
       this.saveState = next;
-      if (this.synced && this.settled) this.baseline = readBlocks(this.doc!);
+      if (this.synced && this.settled) this.agree(readBlocks(this.doc!));
       this.options.onSaveState?.(next);
     }
     this.checkLeft();
+  }
+
+  /** From here on, what differs from these blocks is what the page may not have. */
+  private agree(blocks: Block[]): void {
+    this.baseline = blocks;
+    this.touched.clear();
   }
 
   /** The page holds everything done here. */
@@ -331,31 +355,29 @@ export class YjsSession {
   };
 
   private rejoinLater(): void {
-    if (this.rejoinTimer || this.gaveUp) return;
+    if (this.rejoinTimer) return;
     const delay = Math.min(REJOIN_DELAY_MS * 2 ** this.rejoins, REJOIN_MAX_DELAY_MS);
     this.rejoins += 1;
     this.rejoinTimer = setTimeout(() => {
       this.rejoinTimer = undefined;
-      // Without a connection the next one joins by itself
       if (this.socket.connected) this.join();
+      // A socket the server closed (the sign-in had run out) does not connect again by itself
+      else if (!this.socket.active) void this.reconnect();
     }, delay);
   }
 
-  /** No document can be shared any more: the page editor goes on with the blocks as they are. */
-  private giveUp(): void {
-    if (this.gaveUp || !this.doc) return;
-    if (this.onLeft) {
-      this.refused ??= readBlocks(this.doc);
-      this.checkLeft();
-      return;
-    }
-    this.gaveUp = true;
-    this.detachDoc?.();
-    this.detachDoc = null;
-    this.doc.destroy();
-    this.doc = null;
-    this.synced = false;
-    this.status();
+  private async reconnect(): Promise<void> {
+    await this.options.refreshAuth?.().catch(() => undefined);
+    if (!this.destroyed) this.socket.connect();
+  }
+
+  /** The server takes nothing from this version of the editor: a reload is needed. */
+  private outdated(): void {
+    if (!this.doc || this.settled || this.refused) return;
+    this.refused = readBlocks(this.doc);
+    const lost = this.notHeldBy([], this.baseline ?? [], this.refused);
+    if (lost && !this.onLeft) this.options.onOfflineChanges?.(lost);
+    this.updateSaveState();
   }
 
   private onStored = (data: { stored: number }) => {
@@ -368,14 +390,13 @@ export class YjsSession {
    * holds it.
    */
   flushSaved(timeoutMs = 10_000): Promise<boolean> {
-    if (!this.doc || !this.synced || !this.canEdit)
-      return Promise.resolve(this.saveState !== 'error');
+    if (!this.doc || !this.synced || !this.canEdit) return Promise.resolve(this.settled);
     return new Promise((resolve) => {
       const done = (ok: boolean) => {
         clearTimeout(timer);
         this.socket.off('yjs:saved', onSaved);
         this.socket.off('disconnect', onLost);
-        resolve(ok && this.saveState !== 'error' && this.saveState !== 'saving');
+        resolve(ok && this.settled);
       };
       const onSaved = (data: { success: boolean }) => done(data.success);
       const onLost = () => done(false);
@@ -395,7 +416,7 @@ export class YjsSession {
    * own to change while it reads as it did when the page was opened, or as this editor's own
    * autosave had stored it.
    */
-  private mergeEarly({ from, to, own = [] }: EarlyEdits): OfflineChanges | null {
+  private mergeEarly({ from, to, own = [], stored = [] }: EarlyEdits): OfflineChanges | null {
     const doc = this.doc!;
     const order = (blocks: Block[], among: Set<string>) =>
       blocks
@@ -411,6 +432,7 @@ export class YjsSession {
       versions.flatMap((blocks) => blocks.filter((block) => block.id === id));
     const now = () => new Map(readBlocks(doc).map((block) => [block.id, block]));
     const start = readBlocks(doc);
+    const wasInPage = new Set([from, ...stored].flat().map((block) => block.id));
     const mayMove =
       moved && versions.some((blocks) => order(blocks, ids(start)) === order(start, ids(blocks)));
     const lost: Block[] = [];
@@ -420,10 +442,8 @@ export class YjsSession {
         const current = now().get(block.id);
         const mine = known(block.id);
         if (current && sameBlock(current, block)) return;
-        const stored = own
-          .flat()
-          .some((b) => b.id === block.id && current && sameBlock(b, current));
-        if (old && sameBlock(old, block) && !stored) return;
+        const sent = own.flat().some((b) => b.id === block.id && current && sameBlock(b, current));
+        if (old && sameBlock(old, block) && !sent) return;
         if (current && mine.some((version) => sameBlock(version, current))) {
           updateBlock(doc, block.id, {
             type: block.type,
@@ -431,7 +451,7 @@ export class YjsSession {
             properties: block.properties,
           });
           setBlockIndent(doc, block.id, blockIndent(block));
-        } else if (!current && mine.length === 0) {
+        } else if (!current && !wasInPage.has(block.id)) {
           const shown = Array.from(now().keys());
           const above = index > 0 ? shown.indexOf(to[index - 1].id) : -1;
           insertBlock(doc, index > 0 && above < 0 ? shown.length : above + 1, block);
@@ -443,24 +463,33 @@ export class YjsSession {
         if (known(id).some((version) => sameBlock(version, current))) deleteBlock(doc, id);
       }
       if (mayMove) {
-        const shown = now();
-        to.filter((block) => shown.has(block.id)).forEach((block, at) => {
-          moveBlock(doc, block.id, at);
-        });
+        // The person's order in the places their blocks have; blocks others added stay put
+        const shown = Array.from(now().keys());
+        const mine = to.map((block) => block.id).filter((id) => shown.includes(id));
+        const placed = new Set(mine);
+        shown
+          .map((id) => (placed.has(id) ? mine.shift()! : id))
+          .forEach((id, at) => moveBlock(doc, id, at));
       }
     }, LOCAL_ORIGIN);
     return lost.length > 0 ? changesSince(from, lost) : null;
   }
 
-  /** Changes from `baseline` to `mine` that the document as it is now does not hold. */
-  private notHeld(baseline: Block[], mine: Block[]): OfflineChanges | null {
+  /** What was changed here from `baseline` to `mine` and `current` does not hold. */
+  private notHeldBy(current: Block[], baseline: Block[], mine: Block[]): OfflineChanges | null {
+    const touched = (blocks: Block[]) => blocks.filter((block) => this.touched.has(block.id));
+    return this.notHeld(touched(baseline), touched(mine), current);
+  }
+
+  /** Changes from `baseline` to `mine` that `current` does not hold. */
+  private notHeld(baseline: Block[], mine: Block[], current: Block[]): OfflineChanges | null {
     const changes = changesSince(baseline, mine);
     if (!changes) return null;
-    const held = new Map(readBlocks(this.doc!).map((block) => [block.id, block]));
+    const held = new Map(current.map((block) => [block.id, block]));
     const mineById = new Map(mine.map((block) => [block.id, block]));
     const blocks = changes.blocks.filter(({ id }) => {
-      const current = held.get(id);
-      return !current || !sameBlock(current, mineById.get(id)!);
+      const now = held.get(id);
+      return !now || !sameBlock(now, mineById.get(id)!);
     });
     const removed = baseline.filter((b) => !mineById.has(b.id) && held.has(b.id)).length;
     return blocks.length === 0 && removed === 0 ? null : { blocks, removed };
@@ -471,7 +500,6 @@ export class YjsSession {
       connected: this.socket.connected,
       synced: this.synced,
       hasDocument: this.doc !== null,
-      gaveUp: this.gaveUp,
       ...extra,
     });
   }
@@ -488,16 +516,19 @@ export class YjsSession {
   };
 
   private join() {
-    if (this.gaveUp) return;
     this.sentAtJoin = this.sent;
     this.socket.emit('yjs:join', {
       documentId: this.options.documentId,
       pageId: this.options.pageId,
       schema: YJS_SCHEMA_VERSION,
+      // The size limit is for opening a document, not for coming back to one
+      holds: this.doc !== null,
     });
   }
 
-  private onDisconnect = () => {
+  private onDisconnect = (reason?: string) => {
+    this.replaced = null;
+    if (reason === 'io server disconnect') this.rejoinLater();
     this.options.onLog?.('Disconnected from collaboration server');
     this.synced = false;
     this.held = [];
@@ -509,10 +540,9 @@ export class YjsSession {
     try {
       if (data.schema !== YJS_SCHEMA_VERSION || typeof data.epoch !== 'string') {
         this.options.onError?.('The server speaks another collaboration version');
-        this.giveUp();
+        this.outdated();
         return;
       }
-      if (this.gaveUp) return;
       this.held = [];
       this.maxUpdateBytes = data.maxUpdateBytes ?? Infinity;
       const bytes = base64ToBytes(data.stateVector);
@@ -544,6 +574,7 @@ export class YjsSession {
         );
         // An update with nothing in it is two bytes long
         if (missing.byteLength > 2 && this.canEdit) this.send(missing);
+        else this.rejoins = 0;
       } else {
         // First join, a rebuilt document, or refused edits: start from a fresh one.
         let lost: OfflineChanges | null = null;
@@ -557,11 +588,11 @@ export class YjsSession {
         this.doc = new Y.Doc();
         this.detachDoc = this.attach(this.doc);
         this.applyFromServer(bytes);
-        if (mine) lost = this.notHeld(this.baseline!, mine);
+        if (mine) lost = this.notHeldBy(readBlocks(this.doc), this.baseline!, mine);
         if (refused) {
           // The server took none of the last edits here, and which ones is not known (one it had
           // applied may have failed to save), so what the page does not hold now is handed back.
-          const missing = changesSince(readBlocks(this.doc), refused);
+          const missing = this.notHeldBy(readBlocks(this.doc), this.baseline ?? [], refused);
           if (missing && missing.blocks.length > 0) lost = { ...missing, removed: 0 };
         }
         if (lost) this.options.onOfflineChanges?.(lost);
@@ -571,11 +602,13 @@ export class YjsSession {
       this.unsent = false;
       this.synced = true;
       if (early) {
-        const lost = this.canEdit ? this.mergeEarly(early) : this.notHeld(early.from, early.to);
+        const lost = this.canEdit
+          ? this.mergeEarly(early)
+          : this.notHeld(early.from, early.to, readBlocks(this.doc!));
         if (lost) this.options.onOfflineChanges?.({ ...lost, removed: 0 });
       }
       this.updateSaveState();
-      if (this.settled) this.baseline = readBlocks(this.doc!);
+      if (this.settled) this.agree(readBlocks(this.doc!));
       this.status({ userCount: data.userCount });
       this.options.onLog?.('Document initialized', {
         documentId: this.options.documentId,
@@ -587,12 +620,24 @@ export class YjsSession {
     }
   };
 
+  // The server is about to replace the document's contents (a version restore): what it had not
+  // stored of this person's edits is gone with them
+  private onReplacing = () => {
+    if (!this.doc || !this.synced || this.settled || !this.canEdit) return;
+    this.replaced = { baseline: this.baseline ?? [], mine: readBlocks(this.doc) };
+  };
+
   // The server replaced the document's contents (a version restore): same document, new epoch
   private onEpoch = (data: { epoch?: string }) => {
     // Without the right to edit, this document may hold edits the server refused, so it is no
     // replica of the new one: the old epoch is kept, and the join in `onRights` starts afresh.
     if (!this.canEdit) return;
     if (this.synced && typeof data?.epoch === 'string') this.epoch = data.epoch;
+    const replaced = this.replaced;
+    this.replaced = null;
+    if (!replaced || !this.doc) return;
+    const lost = this.notHeldBy(readBlocks(this.doc), replaced.baseline, replaced.mine);
+    if (lost && lost.blocks.length > 0) this.options.onOfflineChanges?.({ ...lost, removed: 0 });
   };
 
   // The server decided this person's right to edit again (access changed, or the page came back
@@ -628,13 +673,17 @@ export class YjsSession {
     if (
       data.code === 'EDIT_PERMISSION_REQUIRED' ||
       data.code === 'ACCESS_REVOKED' ||
-      data.code === 'PAGE_NOT_EDITABLE'
+      data.code === 'PAGE_NOT_EDITABLE' ||
+      data.code === 'PERMISSION_DENIED' ||
+      data.code === 'PAGE_NOT_FOUND'
     ) {
       this.canEdit = false;
-      if (this.doc && this.edited) this.refused ??= readBlocks(this.doc);
+      if (this.doc && !this.settled) this.refused ??= readBlocks(this.doc);
       this.updateSaveState();
-    } else if (data.code === 'DOCUMENT_TOO_LARGE' || data.code === 'CLIENT_OUTDATED') {
-      this.giveUp();
+      // Access may come back; the join says so
+      if (!this.synced) this.rejoinLater();
+    } else if (data.code === 'CLIENT_OUTDATED') {
+      this.outdated();
     } else if (!this.synced) {
       // The join failed, perhaps only for now, and nothing else would bring this session back
       this.rejoinLater();
@@ -681,7 +730,14 @@ export class YjsSession {
       const local = transaction.origin === LOCAL_ORIGIN;
       const blocks = readBlocks(doc);
       if (local && this.refused) this.refused = blocks;
-      if (transaction.origin === 'server' && this.synced && this.settled) this.baseline = blocks;
+      if (transaction.origin === 'server') {
+        if (this.synced && this.settled) this.agree(blocks);
+      } else {
+        for (const { id } of changesSince(this.seen, blocks)?.blocks ?? []) this.touched.add(id);
+        const left = new Set(blocks.map((block) => block.id));
+        for (const { id } of this.seen) if (!left.has(id)) this.touched.add(id);
+      }
+      this.seen = blocks;
       this.options.onBlocksChange(blocks, local ? 'local' : 'remote');
     };
 
