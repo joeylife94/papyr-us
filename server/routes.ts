@@ -3,11 +3,11 @@ import { createServer, type Server as HttpServer } from 'http';
 import { Server as SocketIoServer } from 'socket.io';
 import {
   authMiddleware,
-  requireAccount,
   requireAdmin,
   writeAuthGate,
-  buildAccountRateLimiter,
   buildRateLimiter,
+  buildAccountRateLimiter,
+  parseTeamReference,
   requireAuthIfEnabled,
   requirePagePermission,
   requireTeamMembership,
@@ -17,7 +17,7 @@ import {
 } from './middleware.js';
 import { config } from './config.js';
 import {
-  insertWikiPageSchema,
+  createPageRequestSchema,
   updateWikiPageSchema,
   type WikiPage,
   searchSchema,
@@ -50,6 +50,9 @@ import {
   sanitizePageMetadata,
   type CalendarEvent,
   type Task,
+  type Notification,
+  type PagePermission,
+  type Team,
 } from '../shared/schema.js';
 import {
   upload,
@@ -113,9 +116,31 @@ import type { Request } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import passport from 'passport';
-import { eq, and, isNull } from 'drizzle-orm';
-import { ANONYMOUS_PAGE_VIEWER, DBStorage, OrganizationRequiredError } from './storage.js';
+import { oauthStateCookie, oauthStateCookieOptions } from './oauth-state.js';
+import { eq, and, isNull, sql } from 'drizzle-orm';
+import {
+  ANONYMOUS_PAGE_VIEWER,
+  DBStorage,
+  OrganizationRequiredError,
+  PageCreatorUnavailableError,
+  TeamBusyError,
+} from './storage.js';
+import { notifyPageAccessChanged, notifyPageRestored } from './services/page-access-events.js';
 import { createUserInDefaultOrganization } from './organizations.js';
+import {
+  buildAddressRateLimiter,
+  invitationIntentCookieOptions,
+  requireSameOriginJson,
+} from './organization-invitation-routes.js';
+import {
+  invitationIntentCookie,
+  INVITATION_INVALID_BODY,
+  SIGNUP_REFUSAL_MESSAGES,
+  decideSignup,
+  isPlausibleInvitationToken,
+} from './organization-invitations.js';
+import { generateTeamUrlName } from './team-names.js';
+import { TEAM_DISPLAY_NAME_MAX_LENGTH } from '../shared/team-members.js';
 import { registerKnowledgeRoutes } from './routes/knowledge.js';
 import { buildKnowledgeGraph, suggestAiLinks } from './services/knowledge-graph.js';
 import { aiRefusalFor, aiUsableBy, requireOrganizationAi } from './organization-guards.js';
@@ -128,10 +153,30 @@ import { registerTagRoutes } from './routes/tags.js';
 import { contentWithLinkTitles, singlePageMarkdown } from './services/vault-export.js';
 import { pageLinkTokenIds } from './services/vault-format.js';
 import { featureFlags } from './features.js';
+import {
+  MENTION_SEARCH_MAX_LENGTH,
+  extractMentionIds,
+  stripUnlistedMentions,
+} from '../shared/comment-mentions.js';
+import {
+  failClosedPlan,
+  planCommentNotifications,
+  planEditNotifications,
+} from './services/comment-notify.js';
 import { postgresErrorOf } from './db-errors.js';
 import { registerDatabaseRoutes } from './routes/database.js';
 import { registerSyncedBlockRoutes } from './routes/synced-blocks.js';
 import { readableLinkTarget, registerPageEmbedRoutes } from './routes/page-embeds.js';
+import {
+  notifyGrantChanged,
+  notifyPublicAccessChanged,
+  pageOwnerGate,
+  parsePermissionGrant,
+  toShareLink,
+} from './page-sharing-routes.js';
+import { PUBLIC_GRANT_LEVELS, effectivePublicLevel } from '../shared/page-sharing.js';
+import { checkedPageId, parsePageIdParam } from './page-ids.js';
+import { parseTeamIdParam, readTeamIdQuery } from './team-ids.js';
 
 interface MulterRequest extends Request {
   files?: any[];
@@ -177,6 +222,61 @@ function organizationRequired(req: AuthRequest, res: Response) {
     : res.status(401).json({ message: 'Authentication required' });
 }
 
+// ---- WP0b: page creation always has an account behind it ----
+
+/**
+ * A page records the account that created it, taken from the session. Whatever
+ * ENFORCE_AUTH_WRITES says, a request without a session creates no page. Runs before the other
+ * checks of a creating route, so a signed-out caller gets the same 401 whatever else is wrong.
+ */
+const requireSessionToCreatePage: RequestHandler = (req: AuthRequest, res, next) => {
+  if (!req.user?.id) return res.status(401).json({ message: 'Authentication required' });
+  next();
+};
+
+/** The one answer to an unknown or inactive account that tries to create a page. */
+function pageCreatorUnavailable(res: Response) {
+  return res.status(403).json({ message: 'This account cannot create pages' });
+}
+
+// ---- end WP0b ----
+
+// A team to create: the display name is required and bounded; the URL name is optional (the
+// server makes one when it is missing or held). The organization is never taken from the request.
+/**
+ * A team as answered to a caller: never with its password hash, and with `hasPassword` saying
+ * whether one is set (the sidebar asks for the team's password from it).
+ */
+function teamAnswer<T extends { password?: unknown }>(
+  team: T
+): Omit<T, 'password'> & { hasPassword: boolean } {
+  const { password, ...rest } = team;
+  return { ...rest, hasPassword: typeof password === 'string' && password !== '' };
+}
+
+/** A directory as answered to an admin: never with its password hash, and with `hasPassword`. */
+function directoryAnswer<T extends { password?: unknown }>(
+  directory: T
+): Omit<T, 'password'> & { hasPassword: boolean } {
+  return teamAnswer(directory);
+}
+
+const createTeamSchema = insertTeamSchema.omit({ membersCanEdit: true }).extend({
+  // A name that team-scoped routes would not read as a name (it starts with a number, such as
+  // `5` or `2024-plans`) is refused. Teams that already have such a name are left alone.
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .refine((value) => {
+      const reference = parseTeamReference(value);
+      return reference !== null && reference !== 'invalid' && 'name' in reference;
+    })
+    .optional(),
+  displayName: z.string().trim().min(1).max(TEAM_DISPLAY_NAME_MAX_LENGTH),
+});
+
 export async function registerRoutes(
   app: Express,
   storage: DBStorage
@@ -190,6 +290,19 @@ export async function registerRoutes(
   // One save pipeline for REST and Yjs page writes (issue #103 E1). Workflows for an autosaved
   // editing session fire once, when the session closes, instead of on every autosave.
   const pageSaveStore = storagePageSaveStore(storage as any);
+
+  // After a page gate: a page in the trash is not written, so a write route answers 404 for it
+  // before anything is read from the body or recorded. (getWikiPage finds live pages only.)
+  const requireLivePage: RequestHandler = async (_req, res, next) => {
+    try {
+      if (!(await storage.getWikiPage(checkedPageId(res)))) {
+        return res.status(404).json({ message: 'Page not found' });
+      }
+    } catch {
+      return res.status(500).json({ message: 'Failed to read page' });
+    }
+    return next();
+  };
   // Page tree rules (issue #103 E5) read pages and permissions through the same storage.
   const pageTreeStore: NewPageStore = {
     getPage: (id) => storage.getWikiPage(id),
@@ -237,7 +350,7 @@ export async function registerRoutes(
   // Initialize Passport for OAuth strategies
   app.use(passport.initialize());
   const { initPassportStrategies } = await import('./services/passport.js');
-  initPassportStrategies(storage.db);
+  initPassportStrategies(storage.db, storage);
 
   // Setup Socket.IO / Yjs collaboration (feature-gated)
   // In personal mode, collaboration is disabled by default and should not:
@@ -304,8 +417,21 @@ export async function registerRoutes(
     rlAI(req, res, (err?: unknown) => (err ? next(err) : optionalAuth(req, res, next)));
   const rlAnalytics = buildRateLimiter({ windowMs: 60_000, max: 60 }); // analytics view recording
 
+  // A sign-up that brings an invitation token is an acceptance without a session: limited per
+  // client address (the shared limiters key on the account only for a verified access token,
+  // otherwise on the address).
+  const rlInvitationSignup = buildAddressRateLimiter({ windowMs: 60_000, max: 10 });
+  const limitInvitationSignup: RequestHandler = (req, res, next) => {
+    const token = req.body?.invitationToken;
+    if (token === undefined || token === null || token === '') return next();
+    // Same-origin JSON only, then the per-address limit.
+    return requireSameOriginJson(req, res, (err?: unknown) =>
+      err ? next(err) : rlInvitationSignup(req, res, next)
+    );
+  };
+
   // User Registration
-  app.post('/api/auth/register', rlAuth, async (req, res) => {
+  app.post('/api/auth/register', rlAuth, limitInvitationSignup, async (req, res) => {
     try {
       if (process.env.E2E_DEBUG_AUTH === '1') {
         logger.debug('[E2E DEBUG] /api/auth/register body', {
@@ -344,20 +470,66 @@ export async function registerRoutes(
         });
       }
 
-      const existingUser = await storage.db.select().from(users).where(eq(users.email, email));
-      if (existingUser.length > 0) {
-        return res.status(409).json({ message: 'User with this email already exists' });
+      // Who may create an account (SIGNUP_MODE, issue #124 X1d). Decided before anything about
+      // existing accounts is said, so a refused sign-up learns nothing about them.
+      const rawInvitationToken = req.body?.invitationToken;
+      const signup = decideSignup({
+        mode: config.signupMode,
+        hasInvitationToken:
+          rawInvitationToken !== undefined &&
+          rawInvitationToken !== null &&
+          rawInvitationToken !== '',
+        isBootstrapAdmin: config.adminEmails.includes(email.toLowerCase()),
+      });
+      if (signup.kind === 'refused') {
+        return res
+          .status(signup.status)
+          .json({ code: signup.code, message: SIGNUP_REFUSAL_MESSAGES[signup.code] });
+      }
+
+      if (signup.kind === 'default_organization') {
+        // Taken ignoring case: BOOT@x.com is the address boot@x.com already has.
+        const existingUser = await storage.db
+          .select()
+          .from(users)
+          .where(sql`lower(${users.email}) = ${email.toLowerCase()}`);
+        if (existingUser.length > 0) {
+          return res.status(409).json({ message: 'User with this email already exists' });
+        }
       }
 
       const hashedPassword = await bcrypt.hash(password, 12);
 
-      // The account joins the default organization in the same transaction (issue #124 X1)
-      const newUser = await createUserInDefaultOrganization(storage.db, {
-        name,
-        email,
-        hashedPassword,
-        provider: 'local',
-      });
+      let newUser: typeof users.$inferSelect;
+      if (signup.kind === 'invitation') {
+        // The account, its membership (without AI access) and the use of the invitation commit
+        // together; one answer for every token that cannot be used.
+        const joined = await storage.registerWithOrganizationInvitation(rawInvitationToken, {
+          name,
+          email,
+          hashedPassword,
+          provider: 'local',
+        });
+        if (joined.kind === 'invalid') return res.status(404).json(INVITATION_INVALID_BODY);
+        if (joined.kind === 'email_mismatch') {
+          return res.status(403).json({
+            code: 'invitation_email_mismatch',
+            message: 'This invitation was made for a different email address',
+          });
+        }
+        if (joined.kind === 'email_taken') {
+          return res.status(409).json({ message: 'User with this email already exists' });
+        }
+        newUser = joined.user;
+      } else {
+        // The account joins the default organization in the same transaction (issue #124 X1)
+        newUser = await createUserInDefaultOrganization(storage.db, {
+          name,
+          email,
+          hashedPassword,
+          provider: 'local',
+        });
+      }
       if (process.env.E2E_DEBUG_AUTH === '1') {
         logger.debug('[E2E DEBUG] /api/auth/register response user', {
           id: newUser.id,
@@ -402,6 +574,12 @@ export async function registerRoutes(
         code: error.code,
         stack: error instanceof Error ? error.stack : undefined,
       });
+      if (error?.name === 'EmailTakenError') {
+        return res.status(409).json({ message: 'User with this email already exists' });
+      }
+      if (error?.name === 'OrganizationBusyError') {
+        return res.status(503).json({ message: 'Organization is busy, try again' });
+      }
       // Handle unique constraint violation for PostgreSQL (code 23505)
       if (postgresErrorOf(error)?.code === '23505') {
         return res.status(409).json({ message: 'User with this email already exists' });
@@ -586,87 +764,111 @@ export async function registerRoutes(
       .json({ message: 'Logged out successfully' });
   });
 
-  // Passport automatically handles OAuth2 state/nonce validation. SameSite=Lax is required for cross-site top-level redirects.
+  // Each sign-in start sets a random `state` in a short-lived cookie (see oauth-state.ts) that the
+  // callback must see returned by the provider. SameSite=Lax is required for cross-site top-level redirects.
   // --- Social Auth Routes ---
+
+  // The social sign-in callbacks: a person turned away by the sign-up policy (SIGNUP_MODE, issue
+  // #124 X1d) goes back to the login page with the reason; every other failure behaves as it did
+  // (failure redirect without a reason, errors to the error handler). The invitation token that
+  // travelled in the cookie is cleared on every return.
+  const socialCallback =
+    (provider: 'google' | 'github'): RequestHandler =>
+    (req, res, next) => {
+      passport.authenticate(provider, { session: false }, (err: unknown, user: any, info: any) => {
+        res.clearCookie(
+          invitationIntentCookie(config.isProduction).name,
+          invitationIntentCookieOptions()
+        );
+        // The sign-in's state is single-use: cleared on every return, accepted or refused
+        res.clearCookie(oauthStateCookie(config.isProduction).name, oauthStateCookieOptions());
+        if (err) return next(err);
+        if (!user) {
+          const code = typeof info?.code === 'string' ? info.code : null;
+          return res.redirect(code && /^[a-z_]+$/.test(code) ? `/login?error=${code}` : '/login');
+        }
+        (req as any).user = user;
+        return next();
+      })(req, res, next);
+    };
+  // Where a social sign-in lands: home, or the join page when the account that signed in carried
+  // an invitation (the token is handed to the page in the URL fragment, which the browser does
+  // not send to any server).
+  const socialSuccessLocation = (req: any): string =>
+    typeof req.invitationCarry === 'string' && isPlausibleInvitationToken(req.invitationCarry)
+      ? `/join#token=${req.invitationCarry}`
+      : '/';
 
   // Google Auth
   if (config.googleClientId && config.googleClientSecret) {
     app.get('/api/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
-    app.get(
-      '/api/auth/google/callback',
-      passport.authenticate('google', { failureRedirect: '/login', session: false }),
-      (req: any, res) => {
-        // A deactivated account gets no session through social sign-in either
-        if (req.user?.isActive === false) {
-          return res.redirect('/login?error=account_deactivated');
-        }
-        const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-        const accessToken = jwt.sign(
-          { id: req.user.id, email: req.user.email, role },
-          config.jwtSecret,
-          {
-            expiresIn: '1h',
-          }
-        );
-        const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-          expiresIn: '30d',
-        });
-        res
-          .cookie('accessToken', accessToken, {
-            httpOnly: true,
-            secure: config.isProduction,
-            sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-            maxAge: 60 * 60 * 1000,
-          })
-          .cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: config.isProduction,
-            sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-            maxAge: 30 * 24 * 60 * 60 * 1000,
-          })
-          .redirect('/');
+    app.get('/api/auth/google/callback', socialCallback('google'), (req: any, res) => {
+      // A deactivated account gets no session through social sign-in either
+      if (req.user?.isActive === false) {
+        return res.redirect('/login?error=account_deactivated');
       }
-    );
+      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
+      const accessToken = jwt.sign(
+        { id: req.user.id, email: req.user.email, role },
+        config.jwtSecret,
+        {
+          expiresIn: '1h',
+        }
+      );
+      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
+        expiresIn: '30d',
+      });
+      res
+        .cookie('accessToken', accessToken, {
+          httpOnly: true,
+          secure: config.isProduction,
+          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
+          maxAge: 60 * 60 * 1000,
+        })
+        .cookie('refreshToken', refreshToken, {
+          httpOnly: true,
+          secure: config.isProduction,
+          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
+          maxAge: 30 * 24 * 60 * 60 * 1000,
+        })
+        .redirect(socialSuccessLocation(req));
+    });
   }
 
   // GitHub Auth
   if (config.githubClientId && config.githubClientSecret) {
     app.get('/api/auth/github', passport.authenticate('github', { scope: ['user:email'] }));
-    app.get(
-      '/api/auth/github/callback',
-      passport.authenticate('github', { failureRedirect: '/login', session: false }),
-      (req: any, res) => {
-        // A deactivated account gets no session through social sign-in either
-        if (req.user?.isActive === false) {
-          return res.redirect('/login?error=account_deactivated');
-        }
-        const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-        const accessToken = jwt.sign(
-          { id: req.user.id, email: req.user.email, role },
-          config.jwtSecret,
-          {
-            expiresIn: '1h',
-          }
-        );
-        const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-          expiresIn: '30d',
-        });
-        res
-          .cookie('accessToken', accessToken, {
-            httpOnly: true,
-            secure: config.isProduction,
-            sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-            maxAge: 60 * 60 * 1000,
-          })
-          .cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: config.isProduction,
-            sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-            maxAge: 30 * 24 * 60 * 60 * 1000,
-          })
-          .redirect('/');
+    app.get('/api/auth/github/callback', socialCallback('github'), (req: any, res) => {
+      // A deactivated account gets no session through social sign-in either
+      if (req.user?.isActive === false) {
+        return res.redirect('/login?error=account_deactivated');
       }
-    );
+      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
+      const accessToken = jwt.sign(
+        { id: req.user.id, email: req.user.email, role },
+        config.jwtSecret,
+        {
+          expiresIn: '1h',
+        }
+      );
+      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
+        expiresIn: '30d',
+      });
+      res
+        .cookie('accessToken', accessToken, {
+          httpOnly: true,
+          secure: config.isProduction,
+          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
+          maxAge: 60 * 60 * 1000,
+        })
+        .cookie('refreshToken', refreshToken, {
+          httpOnly: true,
+          secure: config.isProduction,
+          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
+          maxAge: 30 * 24 * 60 * 60 * 1000,
+        })
+        .redirect(socialSuccessLocation(req));
+    });
   }
 
   // Wiki Pages API
@@ -678,17 +880,28 @@ export async function registerRoutes(
 
   app.get('/api/pages', optionalAuth, async (req: AuthRequest, res) => {
     try {
-      const teamIdParam = req.query.teamId as string;
+      const teamIdParam = req.query.teamId;
       const cursor = req.query.cursor as string | undefined;
 
-      // Resolve teamName string to numeric team ID
+      // A strict team id is an id; any other string is a team name (never a number read from its
+      // first digits). A name that names no team leaves the listing to the caller's own teams.
       let resolvedTeamId: number | undefined;
       if (teamIdParam) {
-        if (!isNaN(parseInt(teamIdParam))) {
-          resolvedTeamId = parseInt(teamIdParam);
-        } else {
-          const team = await storage.getTeamByName(teamIdParam);
-          if (team) {
+        const asId = parseTeamIdParam(teamIdParam);
+        if (asId !== null) {
+          resolvedTeamId = asId;
+        } else if (typeof teamIdParam === 'string') {
+          // A name is looked up in the caller's organization only: a team of another
+          // organization, and any name when there is no caller organization, answers as a name
+          // that names no team.
+          const organizationId = req.user?.id
+            ? await storage.getUserOrganizationId(req.user.id)
+            : null;
+          const team =
+            organizationId === null || organizationId === undefined
+              ? undefined
+              : await storage.getTeamByName(teamIdParam);
+          if (team && Number(team.organizationId) === organizationId) {
             resolvedTeamId = team.id;
           }
         }
@@ -878,13 +1091,16 @@ export async function registerRoutes(
     '/api/pages',
     optionalAuth,
     requireAuthIfEnabled,
+    requireSessionToCreatePage,
     requireTeamMembership,
     async (req: AuthRequest, res) => {
       try {
         // Removed temporary E2E triage logging. The instrumentation used to write
         // `test-server-received-posts.log` during debugging has been cleaned up.
 
-        const pageData = insertWikiPageSchema.parse(req.body);
+        // The author and the creator are the session's account, recorded by storage; an `author`
+        // in the body is dropped.
+        const pageData = createPageRequestSchema.parse(req.body);
 
         // If teamId is provided, find the actual team ID
         if (pageData.teamId && typeof pageData.teamId === 'string') {
@@ -910,11 +1126,7 @@ export async function registerRoutes(
         });
         if (refused) return res.status(refused.status).json({ message: refused.message });
 
-        // Pass creator user ID for automatic owner permission assignment
-        const creatorUserId = req.user?.id;
-        const page = creatorUserId
-          ? await storage.createWikiPage(pageData, creatorUserId)
-          : await storage.createWikiPage(pageData);
+        const page = await storage.createWikiPage(pageData, { userId: req.user.id });
 
         // Trigger workflows for page_created event
         triggerWorkflows('page_created', {
@@ -937,6 +1149,7 @@ export async function registerRoutes(
         res.status(201).json(withRevision(page));
       } catch (error) {
         if (error instanceof OrganizationRequiredError) return organizationRequired(req, res);
+        if (error instanceof PageCreatorUnavailableError) return pageCreatorUnavailable(res);
         res.status(400).json(failureBody('Invalid page data', error));
       }
     }
@@ -946,6 +1159,7 @@ export async function registerRoutes(
     '/api/pages/:id',
     requireAuthIfEnabled,
     requirePagePermission('editor'),
+    requireLivePage,
     async (req: AuthRequest, res) => {
       try {
         const id = parseInt(req.params.id);
@@ -962,8 +1176,9 @@ export async function registerRoutes(
         // Get old page data for comparison and version snapshot
         const oldPage = await storage.getWikiPage(id);
 
-        // Authorship counts as ownership, the team decides who may access the page, and trash
-        // state is the owner's call, so changing any of them needs owner. A page can only move
+        // Authorship counts as ownership on a page with no recorded creator (its author text
+        // naming an account's email makes that account its owner), the team decides who may access the page, and trash state is the
+        // owner's call, so changing any of them needs owner. A page can only move
         // into a team the caller belongs to.
         const changesAuthor =
           updateData.author !== undefined && updateData.author !== oldPage?.author;
@@ -1082,6 +1297,7 @@ export async function registerRoutes(
     '/api/pages/:id/autosave',
     requireAuthIfEnabled,
     requirePagePermission('editor'),
+    requireLivePage,
     async (req: AuthRequest, res) => {
       const id = parseInt(req.params.id);
       if (!Number.isInteger(id) || id <= 0) {
@@ -1226,6 +1442,7 @@ export async function registerRoutes(
     '/api/pages/:id/versions/:versionId/restore',
     requireAuthIfEnabled,
     requirePagePermission('editor'),
+    requireLivePage,
     async (req: AuthRequest, res) => {
       try {
         const pageId = parseInt(req.params.id);
@@ -1319,8 +1536,10 @@ export async function registerRoutes(
   // trashed page in the instance, body included, to any signed-in user).
   app.get('/api/trash', requireAuthIfEnabled, async (req: AuthRequest, res) => {
     try {
-      const teamParam = Number.parseInt(String(req.query.teamId ?? ''), 10);
-      const teamId = Number.isInteger(teamParam) && teamParam > 0 ? teamParam : undefined;
+      // A team id must be a strict id, like DELETE /api/trash (nothing in the client sends one)
+      const team = readTeamIdQuery(req.query.teamId);
+      if (!team.ok) return res.status(400).json({ error: 'Invalid team ID' });
+      const teamId = team.id;
       const viewer = await storage.getPageViewer(req.user?.id);
       res.json(await storage.getTrashPages(viewer, teamId));
     } catch (error) {
@@ -1354,6 +1573,10 @@ export async function registerRoutes(
           }
         }
         await storage.restorePages(together);
+        // Editors with a restored page open: their documents re-read it from the database (what a
+        // document held while the page was trashed is discarded, never written back) and they can
+        // edit again
+        for (const pageId of together) await notifyPageRestored(pageId);
         const restored = await storage.getWikiPage(id);
         res.json({ ...restored, restoredCount: together.length });
       } catch (error) {
@@ -1386,8 +1609,11 @@ export async function registerRoutes(
   // Empty entire trash
   app.delete('/api/trash', requireAuthIfEnabled, requireAdmin, async (req: AuthRequest, res) => {
     try {
-      const teamId = req.query.teamId ? parseInt(req.query.teamId as string) : undefined;
-      const count = await storage.emptyTrash(teamId);
+      // Emptying the trash of one team needs that team named as a strict id; any other spelling
+      // is refused rather than widened to every team.
+      const team = readTeamIdQuery(req.query.teamId);
+      if (!team.ok) return res.status(400).json({ error: 'Invalid team ID' });
+      const count = await storage.emptyTrash(team.id);
       res.json({ message: `${count} page(s) permanently deleted` });
     } catch (error) {
       logger.error('Error emptying trash:', { error });
@@ -1401,6 +1627,7 @@ export async function registerRoutes(
     '/api/pages/:id/duplicate',
     optionalAuth,
     requireAuthIfEnabled,
+    requireSessionToCreatePage,
     requirePagePermission('viewer'),
     async (req: AuthRequest, res) => {
       try {
@@ -1425,7 +1652,6 @@ export async function registerRoutes(
           slug = `${baseSlug}-${suffix++}`;
         }
 
-        const author = (req as any).user?.email || (req as any).user?.name || original.author;
         // The copy gets its own copies of the page's inline databases (#113 §4), in the same
         // transaction as the page.
         const cloned = await storage.duplicateWikiPage(
@@ -1437,19 +1663,19 @@ export async function registerRoutes(
             blocks: original.blocks as any,
             folder: original.folder,
             tags: original.tags,
-            author,
             parentId: original.parentId,
             teamId: original.teamId,
             isPublished: false,
             // The copy keeps the cover only if it is valid (issue #134), as a write would.
             metadata: sanitizePageMetadata(original.metadata) as any,
           },
-          (req as any).user?.id
+          { userId: req.user.id }
         );
 
         res.status(201).json(cloned);
       } catch (error) {
         if (error instanceof OrganizationRequiredError) return organizationRequired(req, res);
+        if (error instanceof PageCreatorUnavailableError) return pageCreatorUnavailable(res);
         logger.error('Error duplicating page:', { error });
         res.status(500).json({ error: 'Failed to duplicate page' });
       }
@@ -1571,6 +1797,7 @@ export async function registerRoutes(
     '/api/pages/import/markdown',
     optionalAuth,
     requireAuthIfEnabled,
+    requireSessionToCreatePage,
     requireTeamMembership,
     async (req: AuthRequest, res) => {
       try {
@@ -1599,8 +1826,6 @@ export async function registerRoutes(
           '-' +
           Date.now().toString(36);
 
-        const author = (req as any).user?.email || (req as any).user?.name || 'imported';
-
         const page = await storage.createWikiPage(
           {
             title: pageTitle,
@@ -1608,16 +1833,16 @@ export async function registerRoutes(
             content,
             folder: folder || 'docs',
             tags: Array.isArray(tags) ? tags : [],
-            author,
             teamId: pageTeamId,
             isPublished: true,
           },
-          (req as any).user?.id
+          { userId: req.user.id }
         );
 
         res.status(201).json(page);
       } catch (error) {
         if (error instanceof OrganizationRequiredError) return organizationRequired(req, res);
+        if (error instanceof PageCreatorUnavailableError) return pageCreatorUnavailable(res);
         logger.error('Error importing markdown:', { error });
         res.status(500).json({ error: 'Failed to import markdown' });
       }
@@ -1928,6 +2153,49 @@ export async function registerRoutes(
     });
   }
 
+  // Realtime: a notification row and its recipient's unread count go to the room of the recipient
+  // account (`user:<id>`), and nowhere else. The one emit path for every producer.
+  const emitNotificationEvent = async (
+    event: 'notification:new' | 'notification:updated',
+    notification: { recipientUserId: number; organizationId: number }
+  ) => {
+    const ns = io?.of('/collab');
+    if (!ns) return;
+    const room = `user:${notification.recipientUserId}`;
+    ns.to(room).emit(event, notification);
+    const count = await storage.getUnreadNotificationCount(
+      notification.recipientUserId,
+      notification.organizationId
+    );
+    ns.to(room).emit('notification:unread-count', {
+      recipientUserId: notification.recipientUserId,
+      count,
+    });
+  };
+
+  // Mentions are a feature of members: whether the account is an active member of the
+  // organization. A failed lookup counts as no.
+  const isActiveOrganizationMember = async (
+    userId: number | undefined,
+    organizationId: number
+  ): Promise<boolean> => {
+    if (!userId) return false;
+    try {
+      if ((await storage.getUserAccount(userId))?.isActive !== true) return false;
+      return (await storage.getUserOrganizationId(userId)) === organizationId;
+    } catch {
+      return false;
+    }
+  };
+  // What is logged about a failure: a name or database code, never the message (it can carry text).
+  const failureCode = (error: unknown): string =>
+    postgresErrorOf(error)?.code ?? (error instanceof Error ? error.name : 'unknown');
+  const commentsUnavailable = {
+    message: 'Comments are temporarily unavailable. Please try again.',
+  };
+  const rlCommentCreate = buildAccountRateLimiter({ windowMs: 60_000, max: 30 });
+  const rlCommentEdit = buildAccountRateLimiter({ windowMs: 60_000, max: 60 });
+
   // Comments API
   app.get(
     '/api/pages/:pageId/comments',
@@ -1937,17 +2205,115 @@ export async function registerRoutes(
       try {
         const pageId = parseInt(req.params.pageId);
         const comments = await storage.getCommentsByPageId(pageId);
-        res.json(comments);
+
+        // A comment that holds mention tokens carries the current names of the people they name,
+        // for a caller who is an active member of the page's organization, and only for those who
+        // are active members who may read the page. Anyone else (signed out, another
+        // organization) gets every token as the neutral label and no `mentions` field, whatever
+        // the ids: the answer does not tell them who is in the organization.
+        const tokenIds = new Map<number, number[]>();
+        for (const comment of comments) {
+          const ids = extractMentionIds(comment.content);
+          if (ids.length > 0) tokenIds.set(comment.id, ids);
+        }
+        if (tokenIds.size === 0) return res.json(comments);
+
+        const page = await storage.getWikiPage(pageId);
+        const callerId = (req as AuthRequest).user?.id;
+        const member = page
+          ? await isActiveOrganizationMember(callerId, Number(page.organizationId))
+          : false;
+        if (!page || !member) {
+          return res.json(
+            comments.map((comment) =>
+              tokenIds.has(comment.id)
+                ? { ...comment, content: stripUnlistedMentions(comment.content, new Set()) }
+                : comment
+            )
+          );
+        }
+
+        let names = new Map<number, string>();
+        try {
+          names = await storage.getReadableOrganizationMembers(
+            Number(page.organizationId),
+            pageId,
+            [...new Set([...tokenIds.values()].flat())]
+          );
+        } catch (error) {
+          logger.warn('Mention names could not be resolved', { pageId, code: failureCode(error) });
+        }
+        res.json(
+          comments.map((comment) => {
+            const ids = tokenIds.get(comment.id);
+            if (!ids) return comment;
+            return {
+              ...comment,
+              mentions: ids
+                .filter((id) => names.has(id))
+                .map((id) => ({ userId: id, name: names.get(id) as string })),
+            };
+          })
+        );
       } catch (error) {
         res.status(400).json({ message: 'Invalid page ID' });
       }
     }
   );
 
+  // The mention picker: people the caller may mention on this page, found by name. Candidates are
+  // active members of the page's organization who may read the page (each one is checked against
+  // the page before it is listed), so nobody who cannot read the page is ever offered. Id and name
+  // only. Limited per account; only members of the page's own organization may search.
+  const rlMentionCandidates = buildAccountRateLimiter({ windowMs: 60_000, max: 30 });
+  app.get(
+    '/api/pages/:pageId/mention-candidates',
+    authMiddleware,
+    rlMentionCandidates,
+    requirePagePermission('commenter'),
+    async (req: AuthRequest, res) => {
+      try {
+        const pageId = parseInt(req.params.pageId);
+        const callerId = Number(req.user?.id);
+        const rawQuery = req.query.q;
+        if (
+          rawQuery !== undefined &&
+          (typeof rawQuery !== 'string' || rawQuery.length > MENTION_SEARCH_MAX_LENGTH)
+        ) {
+          return res.status(400).json({ message: 'Invalid search' });
+        }
+        if ((await storage.getUserAccount(callerId))?.isActive !== true) {
+          return res.status(403).json({ message: 'Account is not active' });
+        }
+        const page = await storage.getWikiPage(pageId);
+        if (!page) return res.status(404).json({ message: 'Page not found' });
+        const callerOrganizationId = await storage.getUserOrganizationId(callerId);
+        if (callerOrganizationId === null || callerOrganizationId !== Number(page.organizationId)) {
+          return res.status(403).json({ message: 'Only members of the organization can mention' });
+        }
+        res.json(
+          await storage.listMentionCandidates(
+            callerOrganizationId,
+            pageId,
+            rawQuery ?? '',
+            callerId
+          )
+        );
+      } catch (error) {
+        res.status(500).json({ message: 'Server error' });
+      }
+    }
+  );
+
   app.post(
     '/api/pages/:pageId/comments',
-    requireAuthIfEnabled,
+    // A comment always needs a session (the handler refused a request without one in both modes),
+    // so the session is verified here whatever ENFORCE_AUTH_WRITES says: the account limiter
+    // needs the verified account.
+    authMiddleware,
+    rlCommentCreate,
     requirePagePermission('commenter'),
+    requireLivePage,
     async (req: AuthRequest, res) => {
       try {
         const pageId = parseInt(req.params.pageId);
@@ -1967,10 +2333,68 @@ export async function registerRoutes(
           pageId,
           ...(req.body.parentId !== undefined && { parentId: req.body.parentId }),
         });
-        const comment = await storage.createComment(commentData);
 
-        // Get page information for trigger context
+        // A reply belongs to a comment of this same page.
+        const parentId = commentData.parentId ?? null;
+        if (parentId !== null) {
+          const parent = await storage.getComment(parentId);
+          if (!parent || parent.pageId !== pageId) {
+            return res.status(400).json({ message: 'Invalid comment data' });
+          }
+        }
+
+        // Mentions are validated and notifications decided before anything is written. When that
+        // cannot be done for a member's comment, nothing is stored and the client keeps the draft.
         const page = await storage.getWikiPage(pageId);
+        let plan = failClosedPlan(commentData.content);
+        if (page) {
+          const actorIsMember = await isActiveOrganizationMember(
+            authorUserId,
+            Number(page.organizationId)
+          );
+          try {
+            plan = await planCommentNotifications(storage, {
+              page: {
+                id: page.id,
+                title: page.title,
+                organizationId: Number(page.organizationId),
+                createdByUserId: page.createdByUserId ?? null,
+              },
+              actorUserId: authorUserId,
+              actorIsMember,
+              content: commentData.content,
+              parentId,
+            });
+          } catch (error) {
+            logger.error('Failed to plan comment notifications', {
+              pageId,
+              code: failureCode(error),
+            });
+            if (actorIsMember) return res.status(503).json(commentsUnavailable);
+            // A commenter outside the organization: stored without live mentions, nobody notified.
+          }
+        }
+        commentData.content = plan.content;
+        const drafts = featureFlags.FEATURE_NOTIFICATIONS ? plan.notifications : [];
+
+        let comment;
+        let created: Notification[] = [];
+        if (drafts.length === 0) {
+          comment = await storage.createComment(commentData);
+        } else {
+          const written = await storage.createCommentWithNotifications(commentData, drafts);
+          comment = written.comment;
+          created = written.notifications;
+        }
+
+        // Realtime delivery after the commit; a failure to emit never reaches the commenter.
+        for (const notification of created) {
+          emitNotificationEvent('notification:new', notification).catch((emitErr) => {
+            logger.warn('Socket emit failed for comment notification', {
+              code: failureCode(emitErr),
+            });
+          });
+        }
 
         // Trigger workflows for comment_added event
         if (page) {
@@ -1997,7 +2421,7 @@ export async function registerRoutes(
     }
   );
 
-  app.put('/api/comments/:id', authMiddleware, async (req: AuthRequest, res) => {
+  app.put('/api/comments/:id', authMiddleware, rlCommentEdit, async (req: AuthRequest, res) => {
     try {
       const id = parseInt(req.params.id);
       const userId = (req.user as any)?.id;
@@ -2014,6 +2438,10 @@ export async function registerRoutes(
       if (!(await storage.checkPagePermission(userId, existing.pageId, 'viewer'))) {
         return res.status(404).json({ message: 'Comment not found' });
       }
+      // A comment of a page in the trash is not changed
+      if (!(await storage.getWikiPage(existing.pageId))) {
+        return res.status(404).json({ message: 'Page not found' });
+      }
       const isOwner = existing.authorUserId != null && existing.authorUserId === userId;
       if (!isOwner) {
         return res.status(403).json({ message: 'Only the comment author can edit this comment' });
@@ -2024,7 +2452,59 @@ export async function registerRoutes(
 
       // updateCommentSchema already strips author/authorUserId to prevent identity tampering
       const updateData = updateCommentSchema.parse(req.body);
-      const comment = await storage.updateComment(id, updateData);
+      // Edited text keeps only mention tokens that name a current reader of the page, and a
+      // member's edit notifies each eligible account it newly mentions (`mention`, once per
+      // edit, never for a token that was already there). Notifications already sent are not
+      // rewritten. An edit by an account outside the organization keeps no token.
+      let drafts: Awaited<ReturnType<typeof planEditNotifications>>['notifications'] = [];
+      if (
+        typeof updateData.content === 'string' &&
+        extractMentionIds(updateData.content).length > 0
+      ) {
+        const page = await storage.getWikiPage(existing.pageId);
+        let plan = failClosedPlan(updateData.content);
+        if (page) {
+          const actorIsMember = await isActiveOrganizationMember(
+            userId,
+            Number(page.organizationId)
+          );
+          try {
+            plan = await planEditNotifications(storage, {
+              page: {
+                id: page.id,
+                title: page.title,
+                organizationId: Number(page.organizationId),
+                createdByUserId: page.createdByUserId ?? null,
+              },
+              actorUserId: userId,
+              actorIsMember,
+              content: updateData.content,
+              previousContent: existing.content,
+            });
+          } catch (error) {
+            logger.error('Failed to plan comment edit', { code: failureCode(error) });
+            if (actorIsMember) return res.status(503).json(commentsUnavailable);
+          }
+        }
+        updateData.content = plan.content;
+        if (featureFlags.FEATURE_NOTIFICATIONS) drafts = plan.notifications;
+      }
+      let comment;
+      let created: Notification[] = [];
+      if (drafts.length === 0) {
+        comment = await storage.updateComment(id, updateData);
+      } else {
+        const written = await storage.updateCommentWithNotifications(id, updateData, drafts);
+        comment = written.comment;
+        created = written.notifications;
+      }
+      for (const notification of created) {
+        emitNotificationEvent('notification:new', notification).catch((emitErr) => {
+          logger.warn('Socket emit failed for comment notification', {
+            code: failureCode(emitErr),
+          });
+        });
+      }
 
       if (!comment) {
         return res.status(404).json({ message: 'Comment not found' });
@@ -2052,6 +2532,10 @@ export async function registerRoutes(
       // to be a page editor.
       if (!(await storage.checkPagePermission(userId, existing.pageId, 'viewer'))) {
         return res.status(404).json({ message: 'Comment not found' });
+      }
+      // A comment of a page in the trash is not changed
+      if (!(await storage.getWikiPage(existing.pageId))) {
+        return res.status(404).json({ message: 'Page not found' });
       }
       const isOwner = existing.authorUserId != null && existing.authorUserId === userId;
       if (isOwner) {
@@ -2081,7 +2565,8 @@ export async function registerRoutes(
   // Get all permissions for a page
   app.get('/api/pages/:id/permissions', authMiddleware, async (req: AuthRequest, res) => {
     try {
-      const pageId = parseInt(req.params.id);
+      const pageId = parsePageIdParam(req.params.id);
+      if (pageId === null) return res.status(404).json({ message: 'Page not found' });
 
       // Check if user has owner permission to view permissions
       const hasOwnerPermission = await storage.checkPagePermission(req.user?.id, pageId, 'owner');
@@ -2099,19 +2584,29 @@ export async function registerRoutes(
   // Add or update a permission for a page
   app.post('/api/pages/:id/permissions', authMiddleware, async (req: AuthRequest, res) => {
     try {
-      const pageId = parseInt(req.params.id);
+      const pageId = parsePageIdParam(req.params.id);
+      if (pageId === null) return res.status(404).json({ message: 'Page not found' });
 
       // Check if user has owner permission to manage permissions
       const hasOwnerPermission = await storage.checkPagePermission(req.user?.id, pageId, 'owner');
       if (!hasOwnerPermission) {
         return res.status(403).json({ message: 'Only page owners can manage permissions' });
       }
+      // Access to a page in the trash is not granted (removing a grant stays possible)
+      if (!(await storage.getWikiPage(pageId))) {
+        return res.status(404).json({ message: 'Page not found' });
+      }
 
+      // A user or team at any level, or the public at viewer or commenter (never above)
+      const parsedGrant = parsePermissionGrant(req.body);
+      if (!parsedGrant) {
+        return res.status(400).json({ message: 'Invalid permission data' });
+      }
       const permissionData = {
         pageId,
-        entityType: req.body.entityType,
-        entityId: req.body.entityId,
-        permission: req.body.permission,
+        entityType: parsedGrant.entityType,
+        entityId: parsedGrant.entityId,
+        permission: parsedGrant.permission,
         grantedBy: req.user?.id,
       };
 
@@ -2127,7 +2622,18 @@ export async function registerRoutes(
         return res.status(400).json({ message: 'Unknown user or team' });
       }
 
-      const permission = await storage.addPagePermission(permissionData);
+      // Public access is one row that names nobody; setting it replaces all the page's public rows
+      const permission =
+        permissionData.entityType === 'public'
+          ? await storage.setPagePublicAccess(
+              pageId,
+              permissionData.permission as 'viewer' | 'commenter',
+              req.user?.id
+            )
+          : await storage.addPagePermission(permissionData);
+      // The grantee's open sessions (every member of a granted team) check again now
+      await notifyGrantChanged(storage, permissionData);
+      if (permissionData.entityType === 'public') await notifyPublicAccessChanged(pageId);
       res.status(201).json(permission);
     } catch (error) {
       res.status(400).json(failureBody('Invalid permission data', error));
@@ -2140,7 +2646,8 @@ export async function registerRoutes(
     authMiddleware,
     async (req: AuthRequest, res) => {
       try {
-        const pageId = parseInt(req.params.id);
+        const pageId = parsePageIdParam(req.params.id);
+        if (pageId === null) return res.status(404).json({ message: 'Page not found' });
         const permissionId = parseInt(req.params.permissionId);
 
         // Check if user has owner permission to manage permissions
@@ -2150,10 +2657,26 @@ export async function registerRoutes(
         }
 
         // Only a permission of this page: owning one page grants nothing on another
-        const deleted = await storage.removePagePermission(pageId, permissionId);
+        // (read first, only to know whom to tell; failing to read never blocks the removal)
+        let existing: PagePermission | undefined;
+        try {
+          existing = (await storage.getPagePermissions(pageId))?.find(
+            (grant: PagePermission) => grant.id === permissionId
+          );
+        } catch {
+          existing = undefined;
+        }
+        // Removing a public row removes every public row of the page
+        const deleted =
+          existing?.entityType === 'public'
+            ? (await storage.setPagePublicAccess(pageId, null), true)
+            : await storage.removePagePermission(pageId, permissionId);
         if (!deleted) {
           return res.status(404).json({ message: 'Permission not found' });
         }
+        // The removed grantee's open sessions (every member of a removed team) check again now
+        if (existing) await notifyGrantChanged(storage, existing);
+        if (existing?.entityType === 'public') await notifyPublicAccessChanged(pageId);
 
         res.json({ message: 'Permission removed successfully' });
       } catch (error) {
@@ -2164,85 +2687,92 @@ export async function registerRoutes(
 
   // ==================== Public Links API ====================
 
+  // Share links are managed by the owner of the page in the path, and only through that page
+  const requireShareOwner = pageOwnerGate(storage);
+
   // Get all public links for a page
-  app.get('/api/pages/:id/share', authMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const pageId = parseInt(req.params.id);
+  app.get(
+    '/api/pages/:id/share',
+    authMiddleware,
+    requireShareOwner,
+    async (req: AuthRequest, res) => {
+      try {
+        const pageId = checkedPageId(res);
 
-      // Check if user has owner or editor permission
-      const hasPermission = await storage.checkPagePermission(req.user?.id, pageId, 'editor');
-      if (!hasPermission) {
-        return res.status(403).json({ message: 'Insufficient permissions to view share links' });
+        // The password hash never leaves the server: the answer says whether a link has one
+        const links = await storage.getPagePublicLinks(pageId);
+        res.json(links.map(toShareLink));
+      } catch (error) {
+        res.status(500).json(failureBody('Failed to get share links', error));
       }
-
-      const links = await storage.getPagePublicLinks(pageId);
-      res.json(links);
-    } catch (error) {
-      res.status(500).json(failureBody('Failed to get share links', error));
     }
-  });
+  );
 
   // Create a public link for a page
-  app.post('/api/pages/:id/share', authMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const pageId = parseInt(req.params.id);
+  app.post(
+    '/api/pages/:id/share',
+    authMiddleware,
+    requireShareOwner,
+    async (req: AuthRequest, res) => {
+      try {
+        const pageId = checkedPageId(res);
 
-      // Check if user has editor or owner permission
-      const hasPermission = await storage.checkPagePermission(req.user?.id, pageId, 'editor');
-      if (!hasPermission) {
-        return res.status(403).json({ message: 'Insufficient permissions to create share links' });
+        // A public link, like a public grant, carries viewer or commenter at most
+        const linkPermission = req.body.permission ?? 'viewer';
+        if (!(PUBLIC_GRANT_LEVELS as readonly string[]).includes(linkPermission)) {
+          return res.status(400).json({ message: 'Invalid permission data' });
+        }
+
+        // Generate random token
+        const token = storage.generatePublicLinkToken();
+
+        // Hash password if provided
+        let hashedPassword: string | undefined;
+        if (req.body.password) {
+          hashedPassword = await bcrypt.hash(req.body.password, 10);
+        }
+
+        const linkData = {
+          pageId,
+          token,
+          password: hashedPassword,
+          permission: linkPermission,
+          expiresAt: req.body.expiresAt ? new Date(req.body.expiresAt) : undefined,
+          createdBy: req.user?.id,
+        };
+
+        const link = await storage.createPublicLink(linkData);
+
+        // Don't send password hash to client
+        res.status(201).json(toShareLink(link));
+      } catch (error) {
+        res.status(400).json(failureBody('Failed to create share link', error));
       }
-
-      // Generate random token
-      const token = storage.generatePublicLinkToken();
-
-      // Hash password if provided
-      let hashedPassword: string | undefined;
-      if (req.body.password) {
-        hashedPassword = await bcrypt.hash(req.body.password, 10);
-      }
-
-      const linkData = {
-        pageId,
-        token,
-        password: hashedPassword,
-        permission: req.body.permission || 'viewer',
-        expiresAt: req.body.expiresAt ? new Date(req.body.expiresAt) : undefined,
-        createdBy: req.user?.id,
-      };
-
-      const link = await storage.createPublicLink(linkData);
-
-      // Don't send password hash to client
-      const { password, ...publicLink } = link;
-      res.status(201).json(publicLink);
-    } catch (error) {
-      res.status(400).json(failureBody('Failed to create share link', error));
     }
-  });
+  );
 
   // Delete a public link
-  app.delete('/api/pages/:id/share/:token', authMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const pageId = parseInt(req.params.id);
-      const token = req.params.token;
+  app.delete(
+    '/api/pages/:id/share/:token',
+    authMiddleware,
+    requireShareOwner,
+    async (req: AuthRequest, res) => {
+      try {
+        const pageId = checkedPageId(res);
+        const token = req.params.token;
 
-      // Check if user has editor or owner permission
-      const hasPermission = await storage.checkPagePermission(req.user?.id, pageId, 'editor');
-      if (!hasPermission) {
-        return res.status(403).json({ message: 'Insufficient permissions to delete share links' });
+        // Only a link of the page in the path, and only by an owner of that page
+        const deleted = await storage.deletePublicLinkForPage(pageId, token);
+        if (!deleted) {
+          return res.status(404).json({ message: 'Share link not found' });
+        }
+
+        res.json({ message: 'Share link deleted successfully' });
+      } catch (error) {
+        res.status(500).json(failureBody('Failed to delete share link', error));
       }
-
-      const deleted = await storage.deletePublicLinkByToken(token);
-      if (!deleted) {
-        return res.status(404).json({ message: 'Share link not found' });
-      }
-
-      res.json({ message: 'Share link deleted successfully' });
-    } catch (error) {
-      res.status(500).json(failureBody('Failed to delete share link', error));
     }
-  });
+  );
 
   // Access a page via public link
   app.get('/api/share/:token', async (req, res) => {
@@ -2254,7 +2784,10 @@ export async function registerRoutes(
       const verification = await storage.verifyPublicLink(token, password);
 
       if (!verification.valid) {
-        return res.status(403).json({ message: verification.error });
+        return res.status(verification.notFound ? 404 : 403).json({
+          message: verification.error,
+          ...(verification.expired && { code: 'link_expired' }),
+        });
       }
 
       const link = verification.link!;
@@ -2268,7 +2801,7 @@ export async function registerRoutes(
       // Return page with permission level
       res.json({
         page,
-        permission: link.permission,
+        permission: effectivePublicLevel(link.permission) ?? 'viewer',
         isPublicLink: true,
       });
     } catch (error) {
@@ -2285,10 +2818,17 @@ export async function registerRoutes(
       const verification = await storage.verifyPublicLink(token, password);
 
       if (!verification.valid) {
-        return res.status(403).json({ valid: false, message: verification.error });
+        return res.status(verification.notFound ? 404 : 403).json({
+          valid: false,
+          message: verification.error,
+          ...(verification.expired && { code: 'link_expired' }),
+        });
       }
 
-      res.json({ valid: true, permission: verification.link?.permission });
+      res.json({
+        valid: true,
+        permission: effectivePublicLevel(verification.link?.permission) ?? 'viewer',
+      });
     } catch (error) {
       res.status(500).json({ valid: false, message: 'Verification failed' });
     }
@@ -2375,10 +2915,11 @@ export async function registerRoutes(
       let teamId: number | undefined;
 
       if (teamParam && teamParam !== 'null') {
-        teamId = parseInt(teamParam, 10);
-        if (!Number.isInteger(teamId) || teamId <= 0) {
+        const team = readTeamIdQuery(teamParam);
+        if (!team.ok || team.id === undefined) {
           return res.status(400).json({ message: 'Invalid team ID' });
         }
+        teamId = team.id;
         if (!req.user?.id) {
           return res.status(401).json({ message: 'Authentication required' });
         }
@@ -2470,10 +3011,11 @@ export async function registerRoutes(
     const teamParam = req.query.teamId as string | undefined;
     let teamId: number | undefined;
     if (teamParam) {
-      teamId = parseInt(teamParam, 10);
-      if (!Number.isInteger(teamId) || teamId <= 0) {
+      const team = readTeamIdQuery(teamParam);
+      if (!team.ok || team.id === undefined) {
         return res.status(400).json({ message: 'Invalid team ID' });
       }
+      teamId = team.id;
       const userTeamIds = req.user?.id ? await storage.getUserTeamIds(req.user.id) : [];
       if (!userTeamIds.includes(teamId)) {
         return res.status(403).json({ message: 'You are not a member of this team' });
@@ -2706,11 +3248,15 @@ export async function registerRoutes(
       res.json({ admin: true });
     });
 
-    // Directory password verification: signed-in accounts only, with a small allowance each
+    // Directory password verification: for a signed-in account, with a small per-account
+    // allowance. Directories belong to no organization, so the lookup is by name.
     const rlDirectoryVerify = buildAccountRateLimiter({ windowMs: 60_000, max: 10 });
-    app.post('/api/directory/verify', requireAccount, rlDirectoryVerify, async (req, res) => {
+    app.post('/api/directory/verify', authMiddleware, rlDirectoryVerify, async (req, res) => {
       try {
-        const { directoryName, password } = req.body;
+        const { directoryName, password } = req.body ?? {};
+        if (typeof directoryName !== 'string' || typeof password !== 'string') {
+          return res.json({ success: false });
+        }
         const isValid = await storage.verifyDirectoryPassword(directoryName, password);
         res.json({ success: isValid });
       } catch (error) {
@@ -2722,7 +3268,7 @@ export async function registerRoutes(
     app.get('/api/admin/directories', rlAdmin, requireAdmin, async (req, res) => {
       try {
         const directories = await storage.getDirectories();
-        res.json(directories);
+        res.json(directories.map(directoryAnswer));
       } catch (error) {
         res.status(500).json({ message: 'Server error' });
       }
@@ -2732,7 +3278,7 @@ export async function registerRoutes(
       try {
         const validatedData = insertDirectorySchema.parse(req.body);
         const directory = await storage.createDirectory(validatedData);
-        res.status(201).json(directory);
+        res.status(201).json(directoryAnswer(directory));
       } catch (error) {
         res.status(400).json({ message: 'Invalid directory data' });
       }
@@ -2746,7 +3292,7 @@ export async function registerRoutes(
         if (!directory) {
           return res.status(404).json({ message: 'Directory not found' });
         }
-        res.json(directory);
+        res.json(directoryAnswer(directory));
       } catch (error) {
         res.status(400).json({ message: 'Invalid directory data' });
       }
@@ -3114,26 +3660,6 @@ export async function registerRoutes(
         return null;
       }
       return { userId, organizationId };
-    };
-
-    // Realtime: the row and the recipient's unread count go to the room of the recipient account,
-    // and nowhere else.
-    const emitNotificationEvent = async (
-      event: 'notification:new' | 'notification:updated',
-      notification: { recipientUserId: number; organizationId: number }
-    ) => {
-      const ns = io?.of('/collab');
-      if (!ns) return;
-      const room = `user:${notification.recipientUserId}`;
-      ns.to(room).emit(event, notification);
-      const count = await storage.getUnreadNotificationCount(
-        notification.recipientUserId,
-        notification.organizationId
-      );
-      ns.to(room).emit('notification:unread-count', {
-        recipientUserId: notification.recipientUserId,
-        count,
-      });
     };
 
     // Whether `userId`, in `organizationId`, may create a notification with this content: the
@@ -3657,12 +4183,12 @@ export async function registerRoutes(
           const userTeamIds = await storage.getUserTeamIds(req.user.id);
           const allTeams = await storage.getTeams();
           const userTeams = allTeams.filter((t) => userTeamIds.includes(t.id));
-          return res.json(userTeams);
+          return res.json(userTeams.map(teamAnswer));
         }
         // If auth not enforced (dev mode), return all
         if (!config.enforceAuthForWrites) {
           const teams = await storage.getTeams();
-          return res.json(teams);
+          return res.json(teams.map(teamAnswer));
         }
         return res.status(401).json({ error: 'Authentication required' });
       } catch (error) {
@@ -3673,57 +4199,102 @@ export async function registerRoutes(
 
     app.get('/api/teams/:id', optionalAuth, async (req: AuthRequest, res) => {
       try {
-        const id = parseInt(req.params.id);
+        const callerId = req.user?.id;
+        if (!callerId && config.enforceAuthForWrites) {
+          return res.status(401).json({ error: 'Authentication required' });
+        }
+        // Only a plain team id names a team; any other spelling names none
+        const id = parseTeamIdParam(req.params.id);
+        if (id === null) return res.status(404).json({ error: 'Team not found' });
 
         // Verify membership for the specific team
-        if (req.user?.id) {
-          const userTeamIds = await storage.getUserTeamIds(req.user.id);
+        if (callerId) {
+          const userTeamIds = await storage.getUserTeamIds(callerId);
           if (!userTeamIds.includes(id)) {
             return res.status(403).json({ error: 'You are not a member of this team' });
           }
-        } else if (config.enforceAuthForWrites) {
-          return res.status(401).json({ error: 'Authentication required' });
         }
 
         const team = await storage.getTeam(id);
         if (!team) {
           return res.status(404).json({ error: 'Team not found' });
         }
-        res.json(team);
+        res.json(teamAnswer(team));
       } catch (error) {
         console.error('Error fetching team:', error);
         res.status(500).json({ error: 'Failed to fetch team' });
       }
     });
 
-    app.post('/api/teams', optionalAuth, requireAuthIfEnabled, async (req: AuthRequest, res) => {
-      try {
-        const validatedData = insertTeamSchema.parse(req.body);
-        // A team belongs to its creator's organization (issue #124 X1), so it needs a creator
-        const creatorUserId = req.user?.id;
-        if (!creatorUserId) {
-          return res.status(401).json({ error: 'Authentication required' });
+    // Any signed-in member of an organization may create a team in it and becomes its owner. The
+    // URL name is the caller's own (a platform admin or an API caller may name it) or made from
+    // the display name. Team names are unique across the instance: when a requested name is
+    // already held, by any organization, the team is created under a suffixed name instead of the
+    // request failing. So a caller who requests a name can tell from the answer whether it was
+    // free (before this a clash answered 500); nothing else about the other team is revealed, and
+    // a name the server makes itself is never taken from the caller.
+    const rlTeamCreate = buildAccountRateLimiter({ windowMs: 60_000, max: 10 });
+    app.post(
+      '/api/teams',
+      optionalAuth,
+      requireAuthIfEnabled,
+      rlTeamCreate,
+      async (req: AuthRequest, res) => {
+        try {
+          // A team belongs to its creator's organization (issue #124 X1), so it needs a creator
+          const creatorUserId = req.user?.id;
+          if (!creatorUserId) {
+            return res.status(401).json({ error: 'Authentication required' });
+          }
+          // A deactivated account is answered like one without an organization
+          if ((await storage.getUserAccount(creatorUserId))?.isActive !== true) {
+            return res
+              .status(403)
+              .json({ error: 'Your account does not belong to an organization' });
+          }
+          const parsed = createTeamSchema.safeParse(req.body);
+          if (!parsed.success) {
+            return res.status(400).json({ error: 'Invalid team data' });
+          }
+          const { name: requestedName, ...rest } = parsed.data;
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            const name =
+              attempt === 0 && requestedName
+                ? requestedName
+                : generateTeamUrlName(requestedName ?? rest.displayName);
+            try {
+              const team = await storage.createTeamWithOwner({ ...rest, name }, creatorUserId);
+              return res.status(201).json(teamAnswer(team));
+            } catch (error) {
+              const db = postgresErrorOf(error);
+              const nameTaken =
+                db?.code === '23505' && (!db.constraint || db.constraint.includes('name'));
+              if (!nameTaken) throw error;
+            }
+          }
+          return res.status(503).json({ error: 'Could not create the team, try again' });
+        } catch (error) {
+          if (error instanceof OrganizationRequiredError) {
+            return res
+              .status(403)
+              .json({ error: 'Your account does not belong to an organization' });
+          }
+          console.error('Error creating team:', error);
+          res.status(500).json({ error: 'Failed to create team' });
         }
-        const team = await storage.createTeamWithOwner(validatedData, creatorUserId);
-        res.status(201).json(team);
-      } catch (error) {
-        if (error instanceof OrganizationRequiredError) {
-          return res.status(403).json({ error: 'Your account does not belong to an organization' });
-        }
-        console.error('Error creating team:', error);
-        res.status(500).json({ error: 'Failed to create team' });
       }
-    });
+    );
 
     app.put('/api/teams/:id', optionalAuth, requireAuthIfEnabled, async (req: AuthRequest, res) => {
       try {
-        const id = parseInt(req.params.id);
-
         // Always verify user's team membership and role for team updates
         const userId = req.user?.id;
         if (!userId) {
           return res.status(401).json({ error: 'Authentication required' });
         }
+        // Only a plain team id names a team; any other spelling names none
+        const id = parseTeamIdParam(req.params.id);
+        if (id === null) return res.status(404).json({ error: 'Team not found' });
         const userRole = await storage.getUserTeamRole(userId, id);
         if (!userRole) {
           return res.status(403).json({ error: 'You are not a member of this team' });
@@ -3739,12 +4310,44 @@ export async function registerRoutes(
           return res.status(400).json({ error: 'Invalid team data' });
         }
 
-        const team = await storage.updateTeam(id, parsed.data);
+        // "Members can edit team pages" is changed under the team's lock, which reads the
+        // caller's role again; the other fields are written as before.
+        const { membersCanEdit, ...otherFields } = parsed.data;
+        // The setting is changed on its own: a body that carries it carries nothing else, so a
+        // refused or failed second write can never leave the setting changed
+        if (membersCanEdit !== undefined && Object.keys(otherFields).length > 0) {
+          return res.status(400).json({ error: 'Invalid team data' });
+        }
+        let team: Team | undefined;
+        if (membersCanEdit !== undefined) {
+          const result = await storage.setTeamMembersCanEdit(id, userId, membersCanEdit);
+          if (!result.ok) {
+            return res.status(result.status).json({
+              error:
+                result.status === 403
+                  ? 'Admin or owner role required to update team'
+                  : result.body.message,
+            });
+          }
+          team = result.value.team;
+          // Members' open sessions on the team's pages check their access again now
+          if (result.value.changed) {
+            for (const memberId of result.value.memberIds) {
+              await notifyPageAccessChanged(memberId);
+            }
+          }
+        }
+        if (Object.keys(otherFields).length > 0) {
+          team = await storage.updateTeam(id, otherFields);
+        }
         if (!team) {
           return res.status(404).json({ error: 'Team not found' });
         }
-        res.json(team);
+        res.json(teamAnswer(team));
       } catch (error) {
+        if (error instanceof TeamBusyError) {
+          return res.status(503).json({ error: 'Team is busy, try again' });
+        }
         console.error('Error updating team:', error);
         res.status(500).json({ error: 'Failed to update team' });
       }
@@ -3756,13 +4359,14 @@ export async function registerRoutes(
       requireAuthIfEnabled,
       async (req: AuthRequest, res) => {
         try {
-          const id = parseInt(req.params.id);
-
           // Always verify user's team ownership for team deletion
           const userId = req.user?.id;
           if (!userId) {
             return res.status(401).json({ error: 'Authentication required' });
           }
+          // Only a plain team id names a team; any other spelling names none
+          const id = parseTeamIdParam(req.params.id);
+          if (id === null) return res.status(404).json({ error: 'Team not found' });
           const userRole = await storage.getUserTeamRole(userId, id);
           if (!userRole) {
             return res.status(403).json({ error: 'You are not a member of this team' });
@@ -3789,12 +4393,21 @@ export async function registerRoutes(
       }
     );
 
-    // Team password verification: signed-in accounts only, with a small allowance each
+    // A team's password is checked for a signed-in account, in that account's organization only
+    // (a team of another organization answers as a team that does not exist), with a small
+    // per-account allowance.
     const rlTeamVerify = buildAccountRateLimiter({ windowMs: 60_000, max: 10 });
-    app.post('/api/teams/verify', requireAccount, rlTeamVerify, async (req, res) => {
+    app.post('/api/teams/verify', authMiddleware, rlTeamVerify, async (req: AuthRequest, res) => {
       try {
-        const { teamName, password } = req.body;
-        const isValid = await storage.verifyTeamPassword(teamName, password);
+        const { teamName, password } = req.body ?? {};
+        if (typeof teamName !== 'string' || typeof password !== 'string') {
+          return res.json({ isValid: false });
+        }
+        const organizationId = await storage.getUserOrganizationId(Number(req.user?.id));
+        if (organizationId === null || organizationId === undefined) {
+          return res.json({ isValid: false });
+        }
+        const isValid = await storage.verifyTeamPassword(teamName, password, organizationId);
         res.json({ isValid });
       } catch (error) {
         console.error('Error verifying team password:', error);
@@ -3896,9 +4509,9 @@ export async function registerRoutes(
         }
       }
 
-      // Only a current owner or admin of the team may add someone to it. A members row on a team
-      // counts as team membership for its email (getUserTeamIds), so this is the same rule as
-      // POST /api/teams/:teamId/memberships, with no exception for a team without members rows.
+      // A directory row names a person and grants nothing: it does not make its email a member
+      // of the team (that is POST /api/teams/:teamId/memberships). Writing the directory of a
+      // team still needs a current owner or admin of that team.
       if (memberData.teamId && req.user?.id) {
         const userRole = await storage.getUserTeamRole(req.user.id, memberData.teamId as number);
         if (!userRole) {
@@ -3934,8 +4547,8 @@ export async function registerRoutes(
       }
 
       const memberData = updateMemberSchema.parse(req.body);
-      // Moving the row to another team adds its email to that team (see POST /api/members), so it
-      // needs the same owner or admin role on the target team
+      // Moving a directory row to another team writes that team's directory, so it needs the same
+      // owner or admin role on the target team
       if (
         memberData.teamId !== undefined &&
         memberData.teamId !== null &&

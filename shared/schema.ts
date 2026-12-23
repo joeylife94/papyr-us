@@ -220,6 +220,12 @@ export const wikiPages = pgTable(
     organizationId: integer('organization_id')
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
+    // The account that created the page, set by the server; null for pages created by automation
+    // or seeds, and for older pages whose creator cannot be established. Provenance only: it
+    // grants no access (drizzle/0027_add_page_creator.sql).
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
   },
   (table) => [
     foreignKey({
@@ -228,6 +234,7 @@ export const wikiPages = pgTable(
       foreignColumns: [teams.id, teams.organizationId],
     }),
     index('idx_wiki_pages_organization_id').on(table.organizationId),
+    index('idx_wiki_pages_created_by_user_id').on(table.createdByUserId),
   ]
 );
 
@@ -242,6 +249,8 @@ export const insertWikiPageSchema = wikiPageInsertColumns
     position: true,
     // Decided by the server from the page's team or creator, never by the client (issue #124 X1).
     organizationId: true,
+    // Set by the server from the session, never by the client (WP0b).
+    createdByUserId: true,
   })
   .extend({
     icon: pageIconSchema.nullable().optional(),
@@ -259,7 +268,13 @@ export const insertWikiPageSchema = wikiPageInsertColumns
 
 export const updateWikiPageSchema = insertWikiPageSchema.partial();
 
+// The body of a request that creates a page. The author is the creating account's name, recorded
+// by the server, so an `author` in the body is dropped (not refused: the editor still sends one).
+export const createPageRequestSchema = insertWikiPageSchema.omit({ author: true });
+
 export type InsertWikiPage = z.infer<typeof insertWikiPageSchema>;
+/** A page to create: the author and the creator are recorded by the server (see PageCreator). */
+export type NewPage = Omit<InsertWikiPage, 'author'>;
 export type UpdateWikiPage = z.infer<typeof updateWikiPageSchema>;
 export type WikiPage = typeof wikiPages.$inferSelect;
 
@@ -450,7 +465,43 @@ export const organizationMembers = pgTable(
 
 export type OrganizationMember = typeof organizationMembers.$inferSelect;
 
-/** The organization existing data and new sign-ups join until signup policies arrive (X1d). */
+// Organization invitations (issue #124 X1d, drizzle/0029_add_organization_invitations.sql). The
+// token is a credential: only its SHA-256 is stored. An invitation is pending until it is
+// accepted, revoked or past expires_at; none of those deletes the row.
+export const invitationRoles = ['member', 'admin'] as const;
+export type InvitationRole = (typeof invitationRoles)[number];
+
+export const organizationInvitations = pgTable(
+  'organization_invitations',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    // Lower-cased. Null: a link anyone holding it may use once.
+    email: text('email'),
+    role: text('role').notNull().default('member'), // 'member' or 'admin', never 'owner'
+    tokenHash: text('token_hash').notNull(),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    expiresAt: timestamp('expires_at').notNull(),
+    acceptedAt: timestamp('accepted_at'),
+    acceptedByUserId: integer('accepted_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    revokedAt: timestamp('revoked_at'),
+  },
+  (table) => [
+    uniqueIndex('organization_invitations_token_hash_unique').on(table.tokenHash),
+    index('idx_organization_invitations_organization_id').on(table.organizationId),
+  ]
+);
+
+export type OrganizationInvitation = typeof organizationInvitations.$inferSelect;
+
+/** The organization existing data and new sign-ups join when no invitation or sign-up policy says otherwise (X1d). */
 export const DEFAULT_ORGANIZATION_SLUG = 'default';
 
 // Teams schema
@@ -466,6 +517,11 @@ export const teams = pgTable(
     color: text('color'), // Tailwind color class
     isActive: boolean('is_active').notNull().default(true),
     order: integer('order').notNull().default(0),
+    // Whether a plain member of the team edits the team's pages (WP7). The column's own default
+    // is off, so a row that is written without it, and every team that existed when the column
+    // was added, keeps members as viewers whatever order a deploy runs its steps in. A team is
+    // created with the setting on by DBStorage.createTeam and createTeamWithOwner.
+    membersCanEdit: boolean('members_can_edit').notNull().default(false),
     // Set by the server from the creator's organization (issue #124 X1); never changes.
     organizationId: integer('organization_id')
       .notNull()
@@ -540,6 +596,18 @@ export const teamMembers = pgTable('team_members', {
 });
 
 export type TeamMember = typeof teamMembers.$inferSelect;
+
+/**
+ * The team_members rows that drizzle/0028_convert_roster_team_access.sql created from directory
+ * (`members`) rows, so that its down file removes exactly those and nothing an owner added or
+ * changed since. A row goes when its membership row goes.
+ */
+export const teamRosterConversions = pgTable('team_roster_conversions', {
+  teamMemberId: integer('team_member_id')
+    .primaryKey()
+    .references(() => teamMembers.id, { onDelete: 'cascade' }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
 
 // Study progress & contribution stats schema
 export const progressStats = pgTable('progress_stats', {

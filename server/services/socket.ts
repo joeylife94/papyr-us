@@ -1,12 +1,12 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { Server as HTTPServer } from 'http';
 import { DBStorage } from '../storage.js';
-import { verifyAccessToken } from '../auth-tokens.js';
+import { verifyActiveAccessToken, InactiveAccountError } from '../auth-tokens.js';
 import { config } from '../config.js';
 import logger from './logger.js';
 import { isRedisEnabled, getRedisClient, getSubscriberClient } from './redis.js';
 import { createAdapter } from '@socket.io/redis-adapter';
-import { onPageAccessChanged } from './page-access-events.js';
+import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
 
 type SaveReason = 'debounce' | 'interval' | 'ttl' | 'eviction';
 
@@ -154,6 +154,8 @@ interface CollaborationSession {
   changes: DocumentChange[];
   lastAccessAt: number;
   dirty: boolean;
+  /** Set once a save found the page no longer editable: nothing more is saved until a rejoin. */
+  pageNotEditable?: boolean;
   latestBlocks?: any[];
   debounceTimer?: NodeJS.Timeout;
   snapshotTimer?: NodeJS.Timeout;
@@ -178,6 +180,8 @@ export class CollaborationManager {
   private sessions = new Map<number, CollaborationSession>();
   private userSessions = new Map<string, number>(); // userId -> pageId
   private saveLimiter = createSaveLimiter();
+  /** Told when a save finds the page no longer editable; the socket layer tells the page's room. */
+  onPageNotEditable?: (pageId: number) => void;
 
   constructor(
     private storage: DBStorage,
@@ -224,9 +228,20 @@ export class CollaborationManager {
     }
 
     session.lastAccessAt = Date.now();
+    // A new join checks the page again: the next save finds out whether it can be written
+    session.pageNotEditable = false;
     session.users.set(connectionId, user);
     this.userSessions.set(connectionId, pageId);
     this.ensureSnapshotTimer(session);
+  }
+
+  /** The page came back from the trash: its session saves again (the next save finds out). */
+  reopenPage(pageId: number): void {
+    const session = this.sessions.get(pageId);
+    if (!session) return;
+    session.pageNotEditable = false;
+    // Periodic snapshots run again while anyone is connected
+    if (session.users.size > 0) this.ensureSnapshotTimer(session);
   }
 
   leaveSession(connectionId: string): void {
@@ -252,7 +267,7 @@ export class CollaborationManager {
     session.lastAccessAt = Date.now();
 
     const blocks = change.data?.blocks;
-    if (Array.isArray(blocks)) {
+    if (Array.isArray(blocks) && !session.pageNotEditable) {
       session.latestBlocks = blocks;
       this.markDirty(pageId);
     }
@@ -338,6 +353,7 @@ export class CollaborationManager {
   async saveSession(pageId: number, reason: SaveReason): Promise<void> {
     const session = this.sessions.get(pageId);
     if (!session) return;
+    if (session.pageNotEditable) return;
     if (!session.dirty) return;
     if (!Array.isArray(session.latestBlocks)) return;
 
@@ -351,7 +367,24 @@ export class CollaborationManager {
     const startedAt = Date.now();
 
     try {
-      await this.storage.updateWikiPage(pageId, { blocks: session.latestBlocks });
+      const updated = await this.storage.updateWikiPage(pageId, { blocks: session.latestBlocks });
+      if (!updated) {
+        // The page was trashed (or is gone) while open: nothing was written
+        session.pageNotEditable = true;
+        session.dirty = false;
+        session.latestBlocks = undefined;
+        if (session.debounceTimer) {
+          clearTimeout(session.debounceTimer);
+          session.debounceTimer = undefined;
+        }
+        this.stopSnapshotTimer(session);
+        logger.warn('Refused legacy collab save: the page is no longer editable', {
+          pageId,
+          reason,
+        });
+        this.onPageNotEditable?.(pageId);
+        return;
+      }
 
       session.dirty = false;
       session.metrics.savesSucceeded += 1;
@@ -522,31 +555,64 @@ export async function revalidateCollabUserAccess(
 ): Promise<void> {
   for (const socket of namespace.sockets.values()) {
     const data = socket.data as any;
-    const pageId = data.pageId as number | undefined;
-    if (data.userIdNum !== userId || !pageId) continue;
-
-    const canRead = await storage.checkPagePermission(userId, pageId, 'viewer');
-    if (data.pageId !== pageId) continue; // moved to another page meanwhile
-    if (!canRead) {
-      collaborationManager.leaveSession(socket.id);
-      data.pageId = undefined;
-      data.userPermission = null;
-      data.canEdit = false;
-      const roomName = `page:${pageId}`;
-      socket.leave(roomName);
-      socket.to(roomName).emit('user-left', { userId: String(userId), timestamp: Date.now() });
-      socket.emit('collab:error', {
-        message: 'Your access to this page has been revoked.',
-        code: 'ACCESS_REVOKED',
-      });
-      continue;
-    }
-
-    const userPermission = await storage.getUserPagePermission(userId, pageId);
-    if (data.pageId !== pageId) continue;
-    data.userPermission = userPermission;
-    data.canEdit = userPermission === 'owner' || userPermission === 'editor';
+    if (data.userIdNum !== userId || !data.pageId) continue;
+    await revalidateCollabSocket(socket, storage, collaborationManager, userId);
   }
+}
+
+/**
+ * The same check for every /collab socket on one page, whoever it belongs to (the page's public
+ * access changed, which names no account). A socket without an account is checked as signed out.
+ */
+export async function revalidateCollabPageAccess(
+  namespace: ReturnType<SocketIOServer['of']>,
+  storage: Pick<DBStorage, 'checkPagePermission' | 'getUserPagePermission'>,
+  collaborationManager: Pick<CollaborationManager, 'leaveSession'>,
+  pageId: number
+): Promise<void> {
+  for (const socket of namespace.sockets.values()) {
+    const data = socket.data as any;
+    if (data.pageId !== pageId) continue;
+    const userId = Number(data.userIdNum);
+    await revalidateCollabSocket(
+      socket,
+      storage,
+      collaborationManager,
+      Number.isInteger(userId) && userId > 0 ? userId : undefined
+    );
+  }
+}
+
+async function revalidateCollabSocket(
+  socket: any,
+  storage: Pick<DBStorage, 'checkPagePermission' | 'getUserPagePermission'>,
+  collaborationManager: Pick<CollaborationManager, 'leaveSession'>,
+  userId: number | undefined
+): Promise<void> {
+  const data = socket.data as any;
+  const pageId = data.pageId as number;
+  const canRead = await storage.checkPagePermission(userId, pageId, 'viewer');
+  if (data.pageId !== pageId) return; // moved to another page meanwhile
+  if (!canRead) {
+    collaborationManager.leaveSession(socket.id);
+    data.pageId = undefined;
+    data.userPermission = null;
+    data.canEdit = false;
+    const roomName = `page:${pageId}`;
+    socket.leave(roomName);
+    socket.to(roomName).emit('user-left', { userId: String(userId ?? ''), timestamp: Date.now() });
+    socket.emit('collab:error', {
+      message: 'Your access to this page has been revoked.',
+      code: 'ACCESS_REVOKED',
+    });
+    return;
+  }
+
+  const userPermission =
+    userId === undefined ? null : await storage.getUserPagePermission(userId, pageId);
+  if (data.pageId !== pageId) return;
+  data.userPermission = userPermission;
+  data.canEdit = userPermission === 'owner' || userPermission === 'editor';
 }
 
 export async function setupSocketIO(
@@ -601,10 +667,29 @@ export async function setupSocketIO(
   const collabNamespace = io.of('/collab');
 
   if (enableCollaboration) {
+    // A save of a page that is no longer editable: its editors lose their edit right and are told
+    // once (the page's room, whoever is in it)
+    collaborationManager.onPageNotEditable = (pageId) => {
+      for (const socket of collabNamespace.sockets.values()) {
+        if ((socket.data as any).pageId === pageId) (socket.data as any).canEdit = false;
+      }
+      collabNamespace.to(`page:${pageId}`).emit('collab:error', {
+        message: 'This page is no longer editable.',
+        code: 'PAGE_NOT_EDITABLE',
+      });
+    };
     // Sessions check page access once at join; check again when a user's access shrinks
     onPageAccessChanged((userId) =>
       revalidateCollabUserAccess(collabNamespace, storage, collaborationManager, userId)
     );
+    onPageGrantsChanged((pageId) =>
+      revalidateCollabPageAccess(collabNamespace, storage, collaborationManager, pageId)
+    );
+    // A page restored from the trash: its editors can edit again
+    onPageRestored(async (pageId) => {
+      collaborationManager.reopenPage(pageId);
+      await revalidateCollabPageAccess(collabNamespace, storage, collaborationManager, pageId);
+    });
   }
 
   // Check if authentication is required (can be disabled for testing, always on in production)
@@ -612,7 +697,7 @@ export async function setupSocketIO(
 
   // JWT authentication middleware for /collab namespace
   if (requireAuth) {
-    collabNamespace.use((socket: AuthenticatedSocket, next) => {
+    collabNamespace.use(async (socket: AuthenticatedSocket, next) => {
       const token =
         socket.handshake.headers?.authorization?.replace('Bearer ', '') ||
         extractCookieToken(socket.handshake.headers?.cookie);
@@ -623,7 +708,8 @@ export async function setupSocketIO(
       }
 
       try {
-        const decoded = verifyAccessToken(token) as {
+        // An access token of an account that is not active (read now) is no session
+        const decoded = (await verifyActiveAccessToken(token, storage as any)) as {
           id: string | number;
           email?: string;
           role?: string;
@@ -638,7 +724,11 @@ export async function setupSocketIO(
           '[Socket.IO] Invalid token:',
           error instanceof Error ? error.message : 'Unknown error'
         );
-        return next(new Error('Invalid token'));
+        return next(
+          new Error(
+            error instanceof InactiveAccountError ? 'Authentication required' : 'Invalid token'
+          )
+        );
       }
     });
   } else {

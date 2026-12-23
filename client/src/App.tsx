@@ -24,6 +24,7 @@ import EditRedirect from '@/pages/edit-redirect';
 import AdminPage from '@/pages/admin';
 import OrganizationPage from '@/pages/organization';
 import Members from '@/pages/members';
+import TeamMembersPage from '@/pages/team-members';
 import FileManager from '@/pages/file-manager';
 import DashboardPage from '@/pages/dashboard';
 import TasksPage from '@/pages/tasks';
@@ -38,6 +39,7 @@ import NotFound from '@/pages/not-found';
 import SharedPage from '@/pages/shared-page';
 import LoginPage from '@/pages/login';
 import RegisterPage from '@/pages/register';
+import JoinPage from '@/pages/join';
 import { FeatureGate } from '@/components/FeatureGate';
 import { runtimeFeatureGates } from '@/features/runtimeFeatureGates';
 
@@ -72,6 +74,11 @@ const EditRedirectWrapper = () => {
 const MembersWrapper = () => {
   const { teamName } = useParams();
   return <Members teamName={teamName} />;
+};
+
+const TeamMembersWrapper = () => {
+  const { teamName } = useParams();
+  return <TeamMembersPage key={teamName ?? ''} teamName={teamName} />;
 };
 
 const TasksPageWrapper = () => {
@@ -158,6 +165,7 @@ function App() {
                 <Routes>
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="/register" element={<RegisterPage />} />
+                  <Route path="/join" element={<JoinPage />} />
                   <Route path="/share/:token" element={<SharedPage />} />
                   <Route element={<ProtectedRoute />}>
                     <Route element={<AppLayout />}>
@@ -258,6 +266,14 @@ function App() {
                         element={
                           <FeatureGate flag="FEATURE_TEAMS">
                             <MembersWrapper />
+                          </FeatureGate>
+                        }
+                      />
+                      <Route
+                        path="/teams/:teamName/team-members"
+                        element={
+                          <FeatureGate flag="FEATURE_TEAMS">
+                            <TeamMembersWrapper />
                           </FeatureGate>
                         }
                       />

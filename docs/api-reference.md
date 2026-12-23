@@ -19,6 +19,10 @@
 | PUT    | `/api/auth/profile`         | JWT    | 프로필 업데이트 (name)                     |
 | POST   | `/api/auth/change-password` | JWT    | 비밀번호 변경                              |
 
+- 로그인이 필요한 요청은 토큰의 계정이 지금 활성인지 확인합니다. 비활성이거나 없는 계정의 토큰은 401 `{ message: 'Invalid token' }`이고, 로그인이 선택인 라우트에서는 로그인하지 않은 호출자로 다룹니다.
+- 소셜 로그인 콜백은 시작할 때 만든 `state`가 돌아올 때만 진행하고(`/login?error=oauth_state`), 기존 계정에는 Provider가 인증한 주소로만 로그인합니다(`/login?error=email_unverified`). 자세한 내용은 [sso-guide.md](./sso-guide.md).
+- 공용 횟수 제한(`rlAuth`, `rlAdmin`, `rlUpload`, `rlAI` 등)은 서명이 확인된 access token이면 계정으로, 아니면 요청 주소로 셉니다.
+
 ### 비밀번호 정책
 
 - 최소 8자, 최대 128자
@@ -66,6 +70,8 @@
 - 휴지통에 있는 페이지에 `baseRevision`을 보내면 404입니다.
 - 일괄 태그 변경과 워크플로의 `add_tag`는 태그를 한 문장으로 합쳐서, 그 사이에 다른 사람이 저장한 태그를 지우지 않습니다. 버전 복원은 복원 직전 상태를 같은 트랜잭션 안에서 버전으로 남기고, 없는 버전이면 편집 세션을 건드리지 않고 404입니다.
 
+- 쿼리의 `teamId`(`/api/pages`, `/api/page-tree`, `/api/page-links/search`, `/api/trash`)는 0으로 시작하지 않는 숫자만 팀 id로 읽습니다. `/api/pages`에서는 그 밖의 문자열을 호출자 조직 안의 팀 이름으로 찾고(다른 조직의 팀 이름은 없는 이름과 같은 답), 나머지 라우트는 400 `Invalid team ID`입니다.
+
 ---
 
 ## 페이지 즐겨찾기 (Favorites)
@@ -107,30 +113,45 @@
 
 ## 페이지 권한 & 공유 (Permissions & Sharing)
 
-| Method | Endpoint                             | Auth | Description                  |
-| ------ | ------------------------------------ | ---- | ---------------------------- |
-| GET    | `/api/pages/:id/permissions`         | JWT  | 페이지 권한 목록             |
-| POST   | `/api/pages/:id/permissions`         | JWT  | 권한 추가                    |
-| DELETE | `/api/pages/:id/permissions/:permId` | JWT  | 권한 삭제                    |
-| GET    | `/api/pages/:id/share`               | JWT  | 공유 링크 목록               |
-| POST   | `/api/pages/:id/share`               | JWT  | 공유 링크 생성               |
-| DELETE | `/api/pages/:id/share/:token`        | JWT  | 공유 링크 삭제               |
-| GET    | `/api/share/:token`                  | -    | 공유 링크로 페이지 조회      |
-| POST   | `/api/share/:token/verify`           | -    | 비밀번호 보호 공유 링크 검증 |
+| Method | Endpoint                             | Auth   | Description                                |
+| ------ | ------------------------------------ | ------ | ------------------------------------------ |
+| GET    | `/api/pages/:id/sharing`             | JWT    | 누가 접근할 수 있는지 (구성원·읽기 권한자) |
+| GET    | `/api/pages/:id/share-candidates`    | 소유자 | 권한을 줄 사람·팀 검색                     |
+| GET    | `/api/pages/:id/permissions`         | 소유자 | 페이지 권한 목록                           |
+| POST   | `/api/pages/:id/permissions`         | 소유자 | 권한 추가·변경                             |
+| DELETE | `/api/pages/:id/permissions/:permId` | 소유자 | 권한 삭제                                  |
+| GET    | `/api/pages/:id/share`               | 소유자 | 공유 링크 목록                             |
+| POST   | `/api/pages/:id/share`               | 소유자 | 공유 링크 생성                             |
+| DELETE | `/api/pages/:id/share/:token`        | 소유자 | 그 페이지의 공유 링크 삭제                 |
+| GET    | `/api/share/:token`                  | -      | 공유 링크로 페이지 조회                    |
+| POST   | `/api/share/:token/verify`           | -      | 비밀번호 보호 공유 링크 검증               |
+
+- 페이지 경로의 `:id`는 숫자만 받습니다(`^[1-9][0-9]*$`). 그 밖의 표기는 404(공유·권한 경로) 또는 400 `Invalid page ID`입니다.
+- 권한 추가 본문: `{ entityType: "user" | "team", entityId, permission: "viewer" | "commenter" | "editor" | "owner" }` 또는 `{ entityType: "public", permission: "viewer" | "commenter" }`. 공개 권한은 보기·댓글까지만 받고(그 이상은 400), 페이지마다 하나로 저장됩니다. 받는 사람은 페이지 조직의 활성 구성원·팀이어야 하고, 팀 페이지의 개인 권한은 그 팀 멤버에게만 줄 수 있습니다.
+- `/sharing`은 페이지 조직의 활성 구성원이면서 페이지를 읽을 수 있는 사람에게만 답하고(그 밖에는 404), 소유자에게만 계정 번호·이메일·공유 링크를 보여 줍니다.
+- 공유 링크의 권한도 보기·댓글까지만입니다. 응답에 비밀번호 해시는 없고 `hasPassword`만 있습니다. 없는 링크는 404, 만료된 링크는 403 `{ code: "link_expired" }`, 비밀번호가 필요하면 403입니다.
 
 ---
 
 ## 댓글 (Comments)
 
-| Method | Endpoint                      | Auth     | Description                         |
-| ------ | ----------------------------- | -------- | ----------------------------------- |
-| GET    | `/api/pages/:pageId/comments` | Optional | 댓글 목록                           |
-| POST   | `/api/pages/:pageId/comments` | JWT      | 댓글 작성                           |
-| PUT    | `/api/comments/:id`           | JWT      | 댓글 수정 (본인만)                  |
-| DELETE | `/api/comments/:id`           | JWT      | 댓글 삭제 (본인 또는 페이지 편집자) |
+| Method | Endpoint                                   | Auth     | Description                         |
+| ------ | ------------------------------------------ | -------- | ----------------------------------- |
+| GET    | `/api/pages/:pageId/comments`              | Optional | 댓글 목록                           |
+| POST   | `/api/pages/:pageId/comments`              | JWT      | 댓글 작성                           |
+| PUT    | `/api/comments/:id`                        | JWT      | 댓글 수정 (본인만)                  |
+| DELETE | `/api/comments/:id`                        | JWT      | 댓글 삭제 (본인 또는 페이지 편집자) |
+| GET    | `/api/pages/:pageId/mention-candidates?q=` | JWT      | 멘션할 사람 검색                    |
 
 - 작성자는 그 페이지에 댓글을 달 수 있는 동안에만 자기 댓글을 고치거나 지웁니다. 플랫폼 관리자라는 이유만으로는 남의 댓글을 다룰 수 없습니다(#124 X1c).
 - 호출자가 볼 수 없는 페이지의 댓글은 없는 댓글과 같은 404입니다.
+- 댓글 작성은 `ENFORCE_AUTH_WRITES`와 무관하게 로그인이 필요하고, 계정마다 분당 30회(수정은 60회)로 제한됩니다(429).
+- 답글의 `parentId`는 같은 페이지의 댓글이어야 합니다(아니면 400 `Invalid comment data`).
+- **멘션**: 본문의 `[[user:<계정 번호>]]`. 페이지 조직의 활성 구성원이 쓴 댓글에서, 그 페이지를 읽을 수 있는 같은 조직의 활성 구성원만 멘션으로 남고, 나머지는 저장 전에 `@unknown`으로 바뀝니다. 조직 밖에서 쓴 댓글의 멘션은 모두 `@unknown`이 됩니다. 한 댓글에 20명까지입니다.
+- `GET …/comments`는 호출자가 페이지 조직의 활성 구성원일 때만 멘션을 그대로 두고 `mentions: [{ userId, name }]`를 붙입니다. 그 밖의 호출자에게는 멘션이 `@unknown`으로 보입니다.
+- `mention-candidates`는 댓글을 달 수 있는 조직 구성원만 쓸 수 있고, 두 글자 이상의 이름으로 그 페이지를 읽을 수 있는 구성원을 10명까지 `{ candidates: [{ id, name }], more, truncated }`로 돌려줍니다. 이메일은 돌려주지 않습니다.
+- 멘션을 확인할 수 없는 일시적인 오류이면 댓글을 저장하지 않고 503으로 답합니다.
+- 알림: 새 댓글은 페이지를 만든 계정에게(`comment`), 답글은 그 스레드에 쓴 사람들에게(`reply`), 멘션은 멘션된 사람에게(`mention`, 댓글 하나에 한 사람당 한 번) 갑니다. 자기 행동으로는 알림을 받지 않고, 페이지를 읽을 수 없거나 페이지 조직의 활성 구성원이 아니면 받지 않습니다. 알림 내용은 댓글 앞부분 140자이며 멘션은 이름으로 표시됩니다.
 
 ---
 
@@ -159,6 +180,33 @@
 
 ---
 
+## 페이지 작성 계정
+
+- `POST /api/pages`, `POST /api/pages/:id/duplicate`, Markdown 가져오기는 `ENFORCE_AUTH_WRITES`와 무관하게 로그인이 필요합니다(401). 비활성 계정은 403 `This account cannot create pages`입니다.
+- 만든 페이지의 `author`는 만든 계정의 이름이고 `createdByUserId`는 그 계정 번호입니다. 본문의 `author`, `createdByUserId`는 무시합니다.
+- 페이지를 돌려주는 모든 응답에 `createdByUserId`(번호 또는 `null`)가 들어 있습니다. 접근 권한은 이 값으로 정해지지 않습니다.
+- 규칙은 [organizations-guide.md](organizations-guide.md#페이지는-만든-계정을-기록합니다)에 있습니다.
+
+---
+
+## 가입과 초대 (Invitations)
+
+| Method | Endpoint                            | Auth          | Description                                       |
+| ------ | ----------------------------------- | ------------- | ------------------------------------------------- |
+| GET    | `/api/auth/signup-policy`           | -             | 가입 방식 (`open` \| `invite_only` \| `closed`)   |
+| GET    | `/api/organization/invitations`     | 소유자·관리자 | 조직의 초대 목록 (토큰·해시 없음)                 |
+| POST   | `/api/organization/invitations`     | 소유자·관리자 | 초대 만들기. 응답에만 링크가 한 번 들어 있음      |
+| DELETE | `/api/organization/invitations/:id` | 소유자·관리자 | 초대 취소                                         |
+| POST   | `/api/invitations/preview`          | -             | `{ token }` → 조직 이름, 역할, 가려진 주소        |
+| POST   | `/api/invitations/accept`           | JWT           | `{ token }` 기존 계정으로 수락                    |
+| POST   | `/api/auth/oauth-invitation`        | -             | `{ token }` 소셜 로그인 왕복 동안 토큰 보관(쿠키) |
+
+- `POST /api/auth/register`는 선택 필드 `invitationToken`을 받습니다. 모드별 규칙과 응답(`signup_closed`, `signup_requires_invitation`, 409 `email_taken` 등)은 [organizations-guide.md](organizations-guide.md#가입과-초대-x1d)에 있습니다.
+- 토큰을 받는 POST는 같은 사이트에서 보낸 `application/json`만 받습니다(`Sec-Fetch-Site: same-origin` 또는 앱과 같은 호스트의 `Origin`). 그 밖에는 403입니다.
+- 사용할 수 없는 토큰(형식 오류, 없음, 만료, 사용됨, 취소, 조직 꺼짐, 초대자 권한 상실)은 모두 404 `{ code: "invitation_invalid" }`입니다.
+
+---
+
 ## 팀 (Teams)
 
 | Method | Endpoint            | Auth        | Description      |
@@ -168,9 +216,30 @@
 | POST   | `/api/teams`        | Conditional | 팀 생성          |
 | PUT    | `/api/teams/:id`    | JWT         | 팀 수정          |
 | DELETE | `/api/teams/:id`    | JWT         | 팀 삭제          |
-| POST   | `/api/teams/verify` | Required    | 팀 비밀번호 검증 (계정당 분당 10회) |
+| POST   | `/api/teams/verify` | JWT         | 팀 비밀번호 검증 |
 
 - `PUT`과 `DELETE`는 `ENFORCE_AUTH_WRITES`와 무관하게 로그인이 필요하고, 팀 역할 검사는 그대로입니다. `PUT`은 정해진 팀 필드만 받으며(그 밖의 키는 무시), 바꿀 필드가 없으면 400 `Invalid team data`입니다(#124 X1c).
+- `POST /api/teams`는 로그인한 조직 구성원이면 누구나 쓸 수 있고, 만든 계정이 소유자가 됩니다. 본문은 `displayName`(1~100자)이 필수이고 `name`은 선택입니다. `name`을 생략하면 서버가 만들고, 요청한 `name`이 이미 있으면 접미사가 붙은 다른 이름으로 만들어집니다(409나 500이 아님). 숫자로 읽히는 `name`은 400 `Invalid team data`입니다. 요청이 너무 잦으면 429입니다.
+- 팀 응답(`GET /api/teams`, `GET /api/teams/:id`, 생성·수정)에는 비밀번호 해시 대신 `hasPassword: boolean`만 들어 있습니다.
+- `POST /api/teams/verify`는 로그인이 필요하고(401), 계정당 1분에 10회로 제한됩니다(429). 팀은 호출자의 조직 안에서만 찾고, 다른 조직의 팀·없는 팀·비밀번호 없는 팀은 모두 200 `{ isValid: false }`입니다. 팀 비밀번호는 사이드바의 팀 열기를 막을 뿐이고, 팀 데이터 접근은 팀 멤버십이 정합니다.
+- `:id`(와 팀 멤버십 라우트의 `:teamId`·`:userId`)는 0으로 시작하지 않는 숫자만, 최대 2147483647입니다. `/api/teams/:id`에서 다른 표기는 404 `{ error: 'Team not found' }`(로그인이 필요한 곳에서는 401이 먼저), 멤버십 라우트에서는 기존 400입니다.
+
+### 팀 멤버십
+
+| Method | Endpoint                                 | Auth | Description                                   |
+| ------ | ---------------------------------------- | ---- | --------------------------------------------- |
+| GET    | `/api/teams/:teamId/members`             | JWT  | 팀 멤버 목록 (팀 멤버)                        |
+| GET    | `/api/teams/:teamId/member-candidates`   | JWT  | 추가할 계정 검색 (소유자·관리자)              |
+| POST   | `/api/teams/:teamId/memberships`         | JWT  | 계정을 팀에 추가 (소유자·관리자)              |
+| PATCH  | `/api/teams/:teamId/memberships/:userId` | JWT  | 역할 변경 (소유자·관리자, 규칙은 가이드 참고) |
+| DELETE | `/api/teams/:teamId/memberships/:userId` | JWT  | 멤버 내보내기 (소유자·관리자)                 |
+| DELETE | `/api/teams/:teamId/memberships/me`      | JWT  | 스스로 나가기                                 |
+
+- 팀 접근은 `team_members` 행으로만 정해집니다. 명단(`/api/members`)의 행은 접근을 주지 않습니다.
+- `member-candidates`는 `?q=`가 두 글자 이상일 때만 찾고, `{ candidates: [{ id, name, email }], more }`로 10명까지 답합니다. 같은 조직의 활성 계정만 나옵니다. 요청이 너무 잦으면 429입니다.
+- 추가는 `{ email }`을 받고 일반 멤버로 넣습니다. 새로 추가되면 201, 이미 멤버이면 200입니다. 다른 조직, 비활성, 없는 계정은 모두 404 `Registered user not found`입니다.
+- 비활성 계정의 호출은 멤버가 아닌 호출과 같은 응답을 받습니다.
+- 규칙은 [organizations-guide.md](organizations-guide.md#팀-멤버)에 있습니다.
 
 ---
 
@@ -290,9 +359,13 @@
 | POST   | `/api/admin/directories`              | Admin | 디렉토리 생성                                   |
 | PATCH  | `/api/admin/directories/:id`          | Admin | 디렉토리 수정                                   |
 | DELETE | `/api/admin/directories/:id`          | Admin | 디렉토리 삭제                                   |
+| POST   | `/api/directory/verify`               | JWT   | 디렉토리 비밀번호 검증                          |
 | GET    | `/api/admin/organizations`            | Admin | 조직 목록 (구성원 수·소유자 수, 개인 정보 없음) |
 | POST   | `/api/admin/organizations`            | Admin | 조직 생성과 첫 소유자 지정                      |
 | POST   | `/api/admin/organizations/:id/owners` | Admin | 소유자 없는 조직의 구성원을 소유자로 지정       |
+
+- 디렉토리 응답에는 비밀번호 해시 대신 `hasPassword: boolean`만 들어 있습니다. 수정에서 비밀번호를 비우면 유지, `null`이면 제거, 값을 넣으면 교체입니다.
+- `POST /api/directory/verify`는 로그인이 필요하고 계정당 1분에 10회로 제한됩니다. 없는 디렉토리는 `{ success: false }`, 비밀번호 없는 디렉토리는 `{ success: true }`입니다.
 
 **조직 관리자 API (#124 X1c).** 플랫폼 관리자가 아니면(비로그인 포함) 403 `Forbidden: admin required`입니다.
 
@@ -343,6 +416,10 @@
 | DELETE | `/api/trash`             | Admin       | 휴지통 비우기 (전체 영구 삭제)    |
 
 > `DELETE /api/pages/:id`는 이제 soft delete로 동작합니다. 페이지의 `deletedAt` 타임스탬프가 설정되며, 일반 조회에서 제외됩니다.
+
+- 휴지통의 페이지에는 쓰지 않습니다. `PUT /api/pages/:id`, 자동 저장, 버전 복원, 댓글 작성·수정·삭제, 권한 부여는 404 `{ message: 'Page not found' }`이고, 실시간 저장도 휴지통 페이지에는 아무것도 쓰지 않습니다. 권한·공유 링크 삭제는 그대로 됩니다.
+- 편집 중에 휴지통으로 간 페이지의 실시간 저장은 거절되고, 그 페이지를 연 편집자에게 `yjs:error`/`collab:error` `{ code: 'PAGE_NOT_EDITABLE' }`가 한 번 갑니다. 복원하면 열린 실시간 문서를 DB에서 다시 읽고 편집 권한을 되살립니다.
+- 휴지통에서 되살리는 길은 `POST /api/trash/:id/restore`입니다. `PUT /api/pages/:id`에 `{ deletedAt: null }`을 보내 되살리던 동작은 이제 404입니다.
 
 ---
 

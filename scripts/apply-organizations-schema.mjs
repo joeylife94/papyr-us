@@ -16,7 +16,20 @@
  * - drizzle/0026_notifications_to_accounts.sql (WP0a): addresses every notification to the
  *   account whose email equals the roster row's, in that account's organization; notifications
  *   that cannot be assigned are kept in notification_roster_archive with a reason, and the
- *   counts are printed.
+ *   counts are printed;
+ * - drizzle/0027_add_page_creator.sql (WP0b): adds wiki_pages.created_by_user_id and, once per
+ *   database, records a creator only for pages whose creation grant and author text prove one (it
+ *   prints how many pages got one). A push that ran first leaves the column empty and unmarked;
+ *   the next prepare fills it and marks it;
+ * - drizzle/0028_convert_roster_team_access.sql (WP2): turns the team access that directory
+ *   (`members`) rows gave into team_members rows, once, and records them.
+ * - drizzle/0029_add_organization_invitations.sql (#124 X1d): adds organization_invitations
+ *   (token hashes only); its down file refuses while an invitation is pending.
+ * - drizzle/0030_report_public_grant_levels.sql (WP4): changes nothing; reports how many public
+ *   grants above commenter exist (they are honoured as viewer).
+ * - drizzle/0031_add_team_members_can_edit.sql (WP7): adds teams.members_can_edit, off for every
+ *   team that exists (a team is created with it on by the application); prints how many teams it
+ *   set to false. A schema push that ran first creates the same column with the same default.
  *
  * All add their columns and constraints under the names push expects, so push then has nothing
  * left to change. All are idempotent, so running this on every deploy is safe.
@@ -28,12 +41,12 @@
  *
  * --down applies the .down.sql files in reverse order. Each refuses while it would lose a
  * boundary (an organization with AI turned off, a member without AI access, more than one
- * organization, or templates of more than one) or would misdeliver or lose a notification (a
- * recipient or sender account with no roster row, a notification of an organization its
- * recipient has left, an archived notification whose records are gone), and then nothing is
- * changed. Like
- * apply-fts-schema.mjs, the script refuses non-local database hosts unless --allow-remote is
- * given.
+ * organization, templates of more than one, a page that records a creator the up file would not
+ * compute again, a converted team membership with a raised role, or an invitation that is still
+ * pending; 0031's down file refuses nothing and reports how many teams had the setting on) or would misdeliver or lose a notification (a recipient or sender account with no
+ * roster row, a notification of an organization its recipient has left, an archived notification
+ * whose records are gone), and then nothing is changed. Like apply-fts-schema.mjs, the script
+ * refuses non-local database hosts unless --allow-remote is given.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -52,6 +65,11 @@ const MIGRATIONS = [
   '0024_add_organization_ai_setting',
   '0025_add_organization_member_ai_access',
   '0026_notifications_to_accounts',
+  '0027_add_page_creator',
+  '0028_convert_roster_team_access',
+  '0029_add_organization_invitations',
+  '0030_report_public_grant_levels',
+  '0031_add_team_members_can_edit',
 ];
 const sqlPaths = (down ? [...MIGRATIONS].reverse() : MIGRATIONS).map((name) =>
   fileURLToPath(new URL(`../drizzle/${name}${down ? '.down' : ''}.sql`, import.meta.url))
@@ -77,10 +95,12 @@ if (!allowRemote && !LOCAL_HOSTS.has(host)) {
 }
 
 const client = new pg.Client({ connectionString: databaseUrl });
-// 0026 prints how many notifications it assigned and held (RAISE NOTICE); the "already exists,
-// skipping" notices of the idempotent files are not repeated.
+// Migrations tell the operator what they did or left undone with NOTICE messages that start with
+// their four-digit number (for example "0026 notifications: 4 assigned ...", "0027: 6 page(s) got
+// a creator ..." or "0028: converted 3 directory row(s) ..." or "0030 public grants: 2 above commenter ..." or "0031 members_can_edit: 3 existing team(s) set to false ..."). Those are printed; every other
+// notice (the "already exists, skipping" of the idempotent files) stays quiet.
 client.on('notice', (notice) => {
-  if (notice.message.startsWith('0026 ')) console.log(`${label} ${notice.message}`);
+  if (/^\d{4}[ :]/.test(notice.message)) console.log(`${label} ${notice.message}`);
 });
 
 try {

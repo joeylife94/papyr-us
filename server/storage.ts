@@ -5,7 +5,7 @@ import {
   pageVersions,
   pageViews,
   type WikiPage,
-  type InsertWikiPage,
+  type NewPage,
   type UpdateWikiPage,
   type Tag,
   type SearchParams,
@@ -53,6 +53,7 @@ import {
   type PermissionLevel,
   type TeamMember,
   type TeamRole,
+  teamRoles,
   type DatabaseSchema,
   type DatabaseRow,
   type DatabaseRelation,
@@ -79,6 +80,7 @@ import {
   pagePermissions,
   publicLinks,
   teamMembers,
+  organizationInvitations,
   organizationMembers,
   organizations,
   organizationRoles,
@@ -97,8 +99,27 @@ import type { RetrievedPageRow } from './services/retrieval.js';
 import type { PageTreeRow } from './services/page-tree.js';
 import type { TagPaneRow } from './services/tag-pane.js';
 import { postgresErrorOf } from './db-errors.js';
-import { defaultOrganizationId } from './organizations.js';
+import { defaultOrganizationId, lockAddressAndCheckTaken } from './organizations.js';
+import {
+  MAX_PENDING_INVITATIONS,
+  decideInvitationAcceptance,
+  decideInvitationCreate,
+  decideInvitationRegistration,
+  decideInvitationRevoke,
+  digestsEqual,
+  generateInvitationToken,
+  hashInvitationToken,
+  invitationStatusOf,
+  invitationUsable,
+  isPlausibleInvitationToken,
+  maskInvitationEmail,
+  grantableInvitationRoles,
+  type InvitationState,
+  type InvitationStatus,
+} from './organization-invitations.js';
 import { PageRevisionConflictError, pageRevision } from './services/page-revision.js';
+import logger from './services/logger.js';
+import { MENTION_SEARCH_LIMIT, MENTION_SEARCH_MIN_LENGTH } from '../shared/comment-mentions.js';
 import {
   MAX_INDEXED_LINKS,
   extractPageLinkIds,
@@ -106,6 +127,14 @@ import {
   isPageId,
 } from '../shared/page-links.js';
 import { isReservedDailyNoteSlug } from '../shared/daily-notes.js';
+import { TEAM_CANDIDATE_LIMIT, TEAM_CANDIDATE_MIN_QUERY_LENGTH } from '../shared/team-members.js';
+import {
+  SHARE_CANDIDATE_LIMIT,
+  SHARE_CANDIDATE_MIN_QUERY_LENGTH,
+  isPermissionLevel,
+  strongestPublicLevel,
+  type PageSharingView,
+} from '../shared/page-sharing.js';
 import {
   DATABASE_LIMITS,
   checkRowData,
@@ -149,6 +178,31 @@ export class OrganizationRequiredError extends Error {
   }
 }
 
+// ---- WP0b: the account a page records as its creator ----
+
+/**
+ * Who a page is recorded as created by. Every path that creates a page names one, so the
+ * compiler finds a path that does not: an account (the session's, never the request's), or
+ * automation (a workflow), which has no account.
+ */
+export type PageCreator = { userId: number } | { automation: true };
+
+/**
+ * Thrown, with nothing written, when the account that is to create a page is unknown or inactive.
+ * Routes answer it with one fixed 403.
+ */
+export class PageCreatorUnavailableError extends Error {
+  constructor() {
+    super('This account cannot create pages');
+    this.name = 'PageCreatorUnavailableError';
+  }
+}
+
+/** The author text of a page created by automation. */
+export const AUTOMATION_AUTHOR = 'Automation';
+
+// ---- end WP0b ----
+
 /** A trashed page as the trash list shows it: no body. */
 export type TrashedPage = Pick<
   WikiPage,
@@ -180,6 +234,9 @@ const MAX_SLUG_INSERT_ATTEMPTS = 100;
 const RESOLVE_LINKS_BATCH = 1000;
 /** Most synced blocks the picker list returns (`getReadableSyncedBlocks`). */
 const SYNCED_BLOCK_LIST_LIMIT = 200;
+/** Mention picker: name matches read per batch and in all while looking for readers of the page. */
+const MENTION_SCAN_BATCH = 50;
+const MENTION_SCAN_LIMIT = 200;
 
 function isTeamPagesForeignKeyViolation(error: unknown): boolean {
   const dbError = postgresErrorOf(error);
@@ -243,6 +300,54 @@ class FootprintRefusal extends Error {
 }
 // ---- end X1c P1 types ----
 
+// ---- X1d: invitations (organization-invitation-routes.ts) ----
+
+/** The outcome of an invitation mutation: a value, or the refusal to answer with. */
+export type InvitationMutationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: number; body: { message: string; code?: string } };
+
+/** One invitation as the inviter's list shows it. The token and its hash are never part of it. */
+export interface InvitationListRow {
+  id: number;
+  email: string | null;
+  role: 'member' | 'admin';
+  status: InvitationStatus;
+  createdAt: Date;
+  expiresAt: Date;
+  createdByName: string | null;
+  acceptedAt: Date | null;
+  acceptedByName: string | null;
+  revokedAt: Date | null;
+}
+
+export type AcceptInvitationResult =
+  | { kind: 'joined'; organizationId: number; organizationName: string; role: 'member' | 'admin' }
+  | { kind: 'already_member'; organizationId: number; organizationName: string }
+  | { kind: 'invalid' }
+  | { kind: 'account_inactive' }
+  | { kind: 'email_mismatch' }
+  | { kind: 'other_organization' };
+
+export type RegisterWithInvitationResult =
+  | {
+      kind: 'registered';
+      user: typeof users.$inferSelect;
+      organizationId: number;
+      role: 'member' | 'admin';
+    }
+  | { kind: 'invalid' }
+  | { kind: 'email_mismatch' }
+  | { kind: 'email_taken' };
+
+/** An invitation row as read by token hash, with what the acceptance rules need. */
+interface InvitationRead {
+  id: number;
+  organizationName: string;
+  state: InvitationState;
+}
+// ---- end X1d types ----
+
 const ORGANIZATION_LOCK_TIMEOUT_MS = 5000;
 
 const ORGANIZATION_ROLE_RANK: Record<OrganizationRole, number> = { owner: 3, admin: 2, member: 1 };
@@ -298,11 +403,56 @@ function lastActiveOwner(activeOwnerCount: number, target: OrganizationMemberSta
   return activeOwnerCount - (target.isActive ? 1 : 0) < 1;
 }
 
+/** Thrown inside an invitation transaction so everything it did is rolled back. */
+class InvitationNotPending extends Error {
+  constructor() {
+    super('invitation_not_pending');
+  }
+}
+
 /** Another request holds the organization's member lock for too long; routes answer 503. */
 export class OrganizationBusyError extends Error {
   constructor() {
     super('Organization is busy');
     this.name = 'OrganizationBusyError';
+  }
+}
+
+// ---- WP2: team members (team-membership-routes.ts) ----
+
+const TEAM_LOCK_TIMEOUT_MS = 5000;
+
+const TEAM_ROLE_RANK: Record<TeamRole, number> = { owner: 3, admin: 2, member: 1 };
+
+/** A stored role outside teamRoles counts as 'member'. */
+function normalizeTeamRole(role: unknown): TeamRole {
+  return (teamRoles as readonly unknown[]).includes(role) ? (role as TeamRole) : 'member';
+}
+
+function isTeamManager(role: TeamRole): boolean {
+  return role === 'owner' || role === 'admin';
+}
+
+/** One member of a team as read inside its lock. */
+export interface TeamMemberState {
+  userId: number;
+  role: TeamRole;
+  isActive: boolean;
+}
+
+export type TeamDecision = OrganizationDecision;
+export type TeamMutationResult<T> = OrganizationMutationResult<T>;
+
+const TEAM_MEMBER_NOT_FOUND = refuseOrganization(404, 'Membership not found');
+const TEAM_MANAGER_REQUIRED = refuseOrganization(403, 'Owner or admin role required');
+const TEAM_LAST_OWNER_REMOVAL = refuseOrganization(409, 'Cannot remove the sole team owner');
+const TEAM_LAST_OWNER_DEMOTION = refuseOrganization(409, 'Cannot demote the sole team owner');
+
+/** Another request holds the team's member lock for too long; routes answer 503. */
+export class TeamBusyError extends Error {
+  constructor() {
+    super('Team is busy');
+    this.name = 'TeamBusyError';
   }
 }
 
@@ -383,17 +533,38 @@ export class DBStorage {
     throw new Error('Failed to allocate a unique page slug');
   }
 
-  async createWikiPage(page: InsertWikiPage, creatorUserId?: number): Promise<WikiPage> {
-    const organizationId = await this.organizationForNewPage(page.teamId, creatorUserId);
-    const createdPage = await this.insertWithUniqueSlug(page.slug, async (slug) => {
-      const result = await this.db
-        .insert(wikiPages)
-        .values({ ...page, slug, organizationId })
-        .returning();
-      return result[0];
+  /**
+   * Creates `page` for `creator`. The page records the creating account and its name as author
+   * (or, for automation, no account and the author "Automation"): both come from `creator`, so
+   * an `author` or `createdByUserId` carried by `page` is overwritten. An unknown or inactive
+   * account creates nothing. The creator id is provenance only; an account's owner grant, written
+   * right after the page, is what makes it the page's owner.
+   */
+  async createWikiPage(page: NewPage, creator: PageCreator): Promise<WikiPage> {
+    await this.assertPageCreatorActive(creator);
+    // Looked up before the transaction: a transaction never waits for a second pool connection.
+    const organizationId = await this.organizationForNewPage(
+      page.teamId,
+      'userId' in creator ? creator.userId : undefined
+    );
+    // The account row is read under a share lock in the same transaction as the insert, so an
+    // account deactivated meanwhile waits for the page and cannot slip one in afterwards.
+    const { createdPage, recorded } = await this.db.transaction(async (tx: any) => {
+      const recorded = await this.recordedPageCreator(tx, creator);
+      const createdPage = await this.insertWithUniqueSlug(page.slug, (slug) =>
+        tx.transaction(async (savepoint: any) => {
+          const result = await savepoint
+            .insert(wikiPages)
+            .values({ ...page, slug, organizationId, ...recorded })
+            .returning();
+          return result[0];
+        })
+      );
+      return { createdPage, recorded };
     });
 
-    if (creatorUserId) {
+    if (recorded.createdByUserId !== undefined) {
+      const creatorUserId = recorded.createdByUserId;
       try {
         await this.setPageOwner(createdPage.id, creatorUserId, creatorUserId);
       } catch (error) {
@@ -406,6 +577,36 @@ export class DBStorage {
       await this.replacePageLinks(createdPage.id, createdPage.content);
     }
     return createdPage;
+  }
+
+  /** Refuses an unknown or inactive account before anything else about the page is looked up. */
+  private async assertPageCreatorActive(creator: PageCreator): Promise<void> {
+    if (!('userId' in creator)) return;
+    const [account] = await this.db
+      .select({ isActive: users.isActive })
+      .from(users)
+      .where(eq(users.id, creator.userId));
+    if (!account || account.isActive !== true) throw new PageCreatorUnavailableError();
+  }
+
+  /**
+   * What a new page records about its creator: the account's id and name, or for automation no
+   * account and the author "Automation". Throws, so nothing is written, when the account is
+   * unknown or inactive. Pass the transaction handle to read inside one.
+   */
+  private async recordedPageCreator(
+    executor: any,
+    creator: PageCreator
+  ): Promise<{ author: string; createdByUserId: number | undefined }> {
+    if (!('userId' in creator)) return { author: AUTOMATION_AUTHOR, createdByUserId: undefined };
+    // Share-locked: a deactivation of this account waits for the transaction that creates the page.
+    const [account] = await executor
+      .select({ name: users.name, isActive: users.isActive })
+      .from(users)
+      .where(eq(users.id, creator.userId))
+      .for('share');
+    if (!account || account.isActive !== true) throw new PageCreatorUnavailableError();
+    return { author: account.name, createdByUserId: creator.userId };
   }
 
   /**
@@ -423,12 +624,15 @@ export class DBStorage {
    */
   async duplicateWikiPage(
     sourcePageId: number,
-    page: InsertWikiPage,
-    creatorUserId?: number
+    page: NewPage,
+    creator: { userId: number }
   ): Promise<WikiPage> {
     const referenced = databaseBlockSchemaIds(page.blocks);
+    const creatorUserId = creator.userId;
+    await this.assertPageCreatorActive(creator);
     const organizationId = await this.organizationForNewPage(page.teamId, creatorUserId);
     return this.db.transaction(async (tx: any) => {
+      const recorded = await this.recordedPageCreator(tx, creator);
       const sources: DatabaseSchema[] =
         referenced.length === 0
           ? []
@@ -451,7 +655,7 @@ export class DBStorage {
         tx.transaction(async (savepoint: any) => {
           const result = await savepoint
             .insert(wikiPages)
-            .values({ ...page, slug, blocks, organizationId })
+            .values({ ...page, slug, blocks, organizationId, ...recorded })
             .returning();
           return result[0];
         })
@@ -510,20 +714,18 @@ export class DBStorage {
       }
 
       // As in createWikiPage, a failed owner grant is logged and does not undo the page.
-      if (creatorUserId) {
-        try {
-          await tx.transaction((savepoint: any) =>
-            savepoint.insert(pagePermissions).values({
-              pageId: copy.id,
-              entityType: 'user',
-              entityId: creatorUserId,
-              permission: 'owner',
-              grantedBy: creatorUserId,
-            })
-          );
-        } catch (error) {
-          console.error('Failed to set page owner permission:', error);
-        }
+      try {
+        await tx.transaction((savepoint: any) =>
+          savepoint.insert(pagePermissions).values({
+            pageId: copy.id,
+            entityType: 'user',
+            entityId: creatorUserId,
+            permission: 'owner',
+            grantedBy: creatorUserId,
+          })
+        );
+      } catch (error) {
+        console.error('Failed to set page owner permission:', error);
       }
 
       if (hasPageLinks(copy.content)) await this.writePageLinks(tx, copy.id, copy.content);
@@ -531,6 +733,11 @@ export class DBStorage {
     });
   }
 
+  /**
+   * Updates a page that is not in the trash; undefined when there is no such page. A page in the
+   * trash is changed only by restoring it (restorePages / restoreWikiPage), so every writer
+   * (REST saves, autosave, Yjs, version restore, bulk edits, workflows) leaves it untouched.
+   */
   async updateWikiPage(
     id: number,
     page: UpdateWikiPage,
@@ -561,19 +768,16 @@ export class DBStorage {
         return result[0];
       });
     }
+    const live = and(eq(wikiPages.id, id), isNull(wikiPages.deletedAt));
     if (page.content === undefined) {
-      const result = await this.db
-        .update(wikiPages)
-        .set(page)
-        .where(eq(wikiPages.id, id))
-        .returning();
+      const result = await this.db.update(wikiPages).set(page).where(live).returning();
       return result[0];
     }
     // Every content write (REST, autosave, Yjs, restore) passes through here. The content and
     // its link index change in one transaction: the row lock taken by the UPDATE orders
     // concurrent saves of the same page, so the index always matches the content that won.
     return this.db.transaction(async (tx: any) => {
-      const result = await tx.update(wikiPages).set(page).where(eq(wikiPages.id, id)).returning();
+      const result = await tx.update(wikiPages).set(page).where(live).returning();
       if (result[0]) await this.writePageLinks(tx, id, result[0].content);
       return result[0];
     });
@@ -1052,7 +1256,8 @@ export class DBStorage {
   /**
    * SQL form of `checkPagePermission(viewer, page, 'viewer')`, for listings that must never
    * reveal a page GET /api/pages/:id would refuse:
-   * - any page with a public grant;
+   * - any page with a public grant of one of the four levels (a public grant is honoured as
+   *   viewer or commenter at most, so every one of them reads: effectivePublicLevel);
    * - otherwise only pages of the viewer's own organization (issue #124 X1), and among those:
    *   - team pages: current members of the team, or a grant to one of the viewer's teams;
    *     authorship and user grants need membership, so they add nothing here;
@@ -1074,7 +1279,15 @@ export class DBStorage {
       and(teamless, grant(sql`pp.entity_type = 'user' AND pp.entity_id = ${viewer.userId}`))!,
     ];
     if (viewer.email) {
-      conditions.push(and(teamless, hasPermissions, eq(wikiPages.author, viewer.email))!);
+      // The author text names an owner only on a page with no recorded creator (older pages).
+      conditions.push(
+        and(
+          teamless,
+          hasPermissions,
+          isNull(wikiPages.createdByUserId),
+          eq(wikiPages.author, viewer.email)
+        )!
+      );
     }
     if (viewer.teamIds.length > 0) {
       conditions.push(inArray(wikiPages.teamId, viewer.teamIds));
@@ -1980,7 +2193,10 @@ export class DBStorage {
       .from(directories)
       .where(eq(directories.name, directoryName));
     const dir = result[0];
-    if (!dir || !dir.password) return true;
+    // A directory that does not exist is not verified. An existing directory without a password
+    // has nothing to verify, so it answers true (it asks for no password).
+    if (!dir) return false;
+    if (!dir.password) return true;
 
     // Only accept bcrypt hashed passwords (no plaintext fallback)
     if (!isBcryptHash(dir.password)) {
@@ -2058,6 +2274,362 @@ export class DBStorage {
     return result.length > 0;
   }
 
+  // ==================== Comment mentions and notifications (WP6) ====================
+
+  /** Ids, parents and author accounts of every comment of the page, for thread participants. */
+  async getPageCommentThreadRows(
+    pageId: number
+  ): Promise<Array<{ id: number; parentId: number | null; authorUserId: number | null }>> {
+    return this.db
+      .select({
+        id: comments.id,
+        parentId: comments.parentId,
+        authorUserId: comments.authorUserId,
+      })
+      .from(comments)
+      .where(eq(comments.pageId, pageId));
+  }
+
+  /**
+   * The accounts among `userIds` that are active members of the organization (and the
+   * organization is active) and may read the page, with their current names. Membership comes
+   * first: a page shared publicly is readable by anyone, which makes nobody outside the
+   * organization eligible. Account names only; never an email.
+   *
+   * A fixed number of queries whatever the number of ids (page, grants, members, team
+   * memberships): the viewer-level rules of `checkPagePermission` evaluated in memory for all
+   * ids at once. tests/integration-layer4/comment-notifications.test.ts compares the two over a
+   * matrix of pages and accounts, so they cannot drift apart unnoticed. An unknown page, or a
+   * page of another organization, gives nobody. Reads only, on the pool, so it must be called
+   * before a transaction is opened, never inside one.
+   */
+  async getReadableOrganizationMembers(
+    organizationId: number,
+    pageId: number,
+    userIds: number[]
+  ): Promise<Map<number, string>> {
+    const result = new Map<number, string>();
+    const wanted = [...new Set(userIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (wanted.length === 0) return result;
+
+    const [page] = await this.db
+      .select({
+        organizationId: wikiPages.organizationId,
+        teamId: wikiPages.teamId,
+        createdByUserId: wikiPages.createdByUserId,
+        author: wikiPages.author,
+      })
+      .from(wikiPages)
+      .where(eq(wikiPages.id, pageId));
+    if (!page || Number(page.organizationId) !== organizationId) return result;
+
+    const members = await this.db
+      .select({ id: users.id, name: users.name, email: users.email })
+      .from(organizationMembers)
+      .innerJoin(users, eq(users.id, organizationMembers.userId))
+      .innerJoin(organizations, eq(organizations.id, organizationMembers.organizationId))
+      .where(
+        and(
+          eq(organizationMembers.organizationId, organizationId),
+          eq(organizations.isActive, true),
+          eq(users.isActive, true),
+          inArray(users.id, wanted)
+        )
+      );
+    if (members.length === 0) return result;
+
+    const grants: PagePermission[] = await this.db
+      .select()
+      .from(pagePermissions)
+      .where(eq(pagePermissions.pageId, pageId));
+    const levels: Record<string, number> = { viewer: 1, commenter: 2, editor: 3, owner: 4 };
+    const reads = (permission: string) => (levels[permission] ?? 0) >= levels.viewer;
+    const pageTeamId = page.teamId ? Number(page.teamId) : null;
+    // The public rows read at the strongest level they are honoured as (strongestPublicLevel),
+    // which is viewer or more for every stored level that is one of the four.
+    const publicLevel = strongestPublicLevel(
+      grants.filter((grant) => grant.entityType === 'public')
+    );
+    const everyone = publicLevel !== null && reads(publicLevel);
+
+    const teamsOf = new Map<number, number[]>();
+    if (!everyone && !(grants.length === 0 && pageTeamId === null)) {
+      const rows = await this.db
+        .select({ userId: teamMembers.userId, teamId: teamMembers.teamId })
+        .from(teamMembers)
+        .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+        .where(
+          and(
+            eq(teams.organizationId, organizationId),
+            inArray(
+              teamMembers.userId,
+              members.map((member: { id: number }) => Number(member.id))
+            )
+          )
+        );
+      for (const row of rows) {
+        const list = teamsOf.get(Number(row.userId)) ?? [];
+        list.push(Number(row.teamId));
+        teamsOf.set(Number(row.userId), list);
+      }
+    }
+
+    for (const member of members) {
+      const id = Number(member.id);
+      const userTeamIds = teamsOf.get(id) ?? [];
+      const isPageTeamMember = pageTeamId !== null && userTeamIds.includes(pageTeamId);
+      let readable = everyone || (grants.length === 0 && pageTeamId === null) || isPageTeamMember;
+      if (!readable && (pageTeamId === null || isPageTeamMember)) {
+        // A page with no recorded creator is owned by the account whose email is its author text.
+        if (page.createdByUserId == null && page.author === member.email) readable = true;
+        const userGrant = grants.find(
+          (grant) => grant.entityType === 'user' && grant.entityId === id
+        );
+        if (userGrant && reads(userGrant.permission)) readable = true;
+      }
+      if (!readable) {
+        const teamGrant = grants.find(
+          (grant) =>
+            grant.entityType === 'team' &&
+            grant.entityId !== null &&
+            userTeamIds.includes(grant.entityId)
+        );
+        if (teamGrant && reads(teamGrant.permission)) readable = true;
+      }
+      if (readable) result.set(id, String(member.name));
+    }
+    return result;
+  }
+
+  /** The current names of active accounts (no organization condition), for naming a sender. */
+  async getActiveAccountNames(userIds: number[]): Promise<Map<number, string>> {
+    const wanted = [...new Set(userIds.filter((id) => Number.isInteger(id) && id > 0))];
+    const result = new Map<number, string>();
+    if (wanted.length === 0) return result;
+    const rows = await this.db
+      .select({ id: users.id, name: users.name })
+      .from(users)
+      .where(and(inArray(users.id, wanted), eq(users.isActive, true)));
+    for (const row of rows) result.set(Number(row.id), String(row.name));
+    return result;
+  }
+
+  /**
+   * Active members of the page's organization who may read the page and whose name contains the
+   * search (at least MENTION_SEARCH_MIN_LENGTH characters, else nothing is read), by name, at
+   * most MENTION_SEARCH_LIMIT of them, and whether there were more. Name matches are taken from
+   * the organization in batches and each batch is filtered with `getReadableOrganizationMembers`
+   * (a fixed number of queries per batch), so an account that cannot read the page is never
+   * returned. The scan covers at most MENTION_SCAN_LIMIT name matches; when it stops before the
+   * matches ran out and fewer than a full list was found, `truncated` is true so the caller can
+   * ask for a longer search instead of silently missing a reader. Id and name only. Reads only.
+   */
+  async listMentionCandidates(
+    organizationId: number,
+    pageId: number,
+    query: string,
+    excludeUserId: number
+  ): Promise<{
+    candidates: Array<{ id: number; name: string }>;
+    more: boolean;
+    truncated: boolean;
+  }> {
+    const trimmed = query.trim();
+    if ([...trimmed].length < MENTION_SEARCH_MIN_LENGTH) {
+      return { candidates: [], more: false, truncated: false };
+    }
+    const needle = '%' + trimmed.replace(/[\\%_]/g, (character) => `\\${character}`) + '%';
+    const found: Array<{ id: number; name: string }> = [];
+    let offset = 0;
+    let exhausted = false;
+    while (offset < MENTION_SCAN_LIMIT && found.length <= MENTION_SEARCH_LIMIT) {
+      const rows = await this.db
+        .select({ id: users.id, name: users.name })
+        .from(organizationMembers)
+        .innerJoin(users, eq(users.id, organizationMembers.userId))
+        .innerJoin(organizations, eq(organizations.id, organizationMembers.organizationId))
+        .where(
+          and(
+            eq(organizationMembers.organizationId, organizationId),
+            eq(organizations.isActive, true),
+            eq(users.isActive, true),
+            sql`${users.id} <> ${excludeUserId}`,
+            sql`${users.name} ILIKE ${needle}`
+          )
+        )
+        .orderBy(asc(users.name), asc(users.id))
+        .limit(MENTION_SCAN_BATCH)
+        .offset(offset);
+      offset += rows.length;
+      if (rows.length < MENTION_SCAN_BATCH) exhausted = true;
+      if (rows.length === 0) break;
+      const readers = await this.getReadableOrganizationMembers(
+        organizationId,
+        pageId,
+        rows.map((row: { id: number }) => Number(row.id))
+      );
+      for (const row of rows) {
+        if (found.length > MENTION_SEARCH_LIMIT) break;
+        if (readers.has(Number(row.id))) found.push({ id: Number(row.id), name: String(row.name) });
+      }
+      if (exhausted) break;
+    }
+    const more = found.length > MENTION_SEARCH_LIMIT;
+    return {
+      candidates: found.slice(0, MENTION_SEARCH_LIMIT),
+      more,
+      truncated: !more && !exhausted,
+    };
+  }
+
+  /**
+   * Writes notifications on the transaction `tx`, only for recipients that are, at the moment of
+   * the write, an active account and an active member of the notification's active organization
+   * (`INSERT ... SELECT ... WHERE EXISTS`), so one recipient who left or was deleted since the
+   * plan was made is skipped without costing the others theirs. What this cannot close: a page
+   * grant revoked in the same instant, since read access was decided when the plan was made.
+   * Never logs content. Returns the rows written.
+   */
+  private async insertCommentNotifications(
+    tx: any,
+    commentId: number,
+    drafts: Array<Omit<InsertNotification, 'relatedCommentId'>>
+  ): Promise<Notification[]> {
+    const written: Notification[] = [];
+    // Drafts of one comment share organization, page and sender; group defensively anyway.
+    const groups = new Map<string, typeof drafts>();
+    for (const draft of drafts) {
+      const key = `${draft.organizationId}|${draft.relatedPageId ?? ''}|${draft.senderUserId ?? ''}`;
+      groups.set(key, [...(groups.get(key) ?? []), draft]);
+    }
+    for (const group of groups.values()) {
+      const first = group[0];
+      const result = await tx.execute(sql`
+        INSERT INTO notifications
+          (type, title, content, recipient_user_id, organization_id, sender_user_id,
+           related_page_id, related_comment_id, is_read)
+        SELECT d.type, d.title, d.content, d.recipient_user_id, ${first.organizationId},
+               ${first.senderUserId ?? null}, ${first.relatedPageId ?? null}, ${commentId}, FALSE
+        FROM unnest(
+          ARRAY[${sql.join(
+            group.map((draft) => sql`${draft.type}`),
+            sql`, `
+          )}]::text[],
+          ARRAY[${sql.join(
+            group.map((draft) => sql`${draft.title}`),
+            sql`, `
+          )}]::text[],
+          ARRAY[${sql.join(
+            group.map((draft) => sql`${draft.content}`),
+            sql`, `
+          )}]::text[],
+          ARRAY[${sql.join(
+            group.map((draft) => sql`${draft.recipientUserId}`),
+            sql`, `
+          )}]::int[]
+        ) AS d(type, title, content, recipient_user_id)
+        WHERE (d.type <> 'mention' OR NOT EXISTS (
+          -- at most one mention notification per comment and person, ever
+          SELECT 1 FROM notifications n
+          WHERE n.related_comment_id = ${commentId}
+            AND n.recipient_user_id = d.recipient_user_id AND n.type = 'mention'
+        )) AND EXISTS (
+          SELECT 1
+          FROM users u
+          JOIN organization_members om ON om.user_id = u.id
+          JOIN organizations o ON o.id = om.organization_id
+          WHERE u.id = d.recipient_user_id AND u.is_active = TRUE
+            AND om.organization_id = ${first.organizationId} AND o.is_active = TRUE
+        )
+        RETURNING id, type, title, content, recipient_user_id, organization_id, sender_user_id,
+                  related_page_id, related_task_id, related_comment_id, is_read, created_at
+      `);
+      for (const row of result.rows as any[]) {
+        written.push({
+          id: Number(row.id),
+          type: row.type,
+          title: row.title,
+          content: row.content,
+          recipientUserId: Number(row.recipient_user_id),
+          organizationId: Number(row.organization_id),
+          senderUserId: row.sender_user_id === null ? null : Number(row.sender_user_id),
+          relatedPageId: row.related_page_id === null ? null : Number(row.related_page_id),
+          relatedTaskId: row.related_task_id === null ? null : Number(row.related_task_id),
+          relatedCommentId: row.related_comment_id === null ? null : Number(row.related_comment_id),
+          isRead: row.is_read === true,
+          createdAt: row.created_at,
+        } as Notification);
+      }
+    }
+    return written;
+  }
+
+  /** The savepoint around `insertCommentNotifications`: a failure drops them all, never the comment. */
+  private async writeCommentNotifications(
+    tx: any,
+    commentId: number,
+    drafts: Array<Omit<InsertNotification, 'relatedCommentId'>>
+  ): Promise<{ notifications: Notification[]; notificationsFailed: boolean }> {
+    if (drafts.length === 0) return { notifications: [], notificationsFailed: false };
+    try {
+      const notificationRows = await tx.transaction((savepoint: any) =>
+        this.insertCommentNotifications(savepoint, commentId, drafts)
+      );
+      return { notifications: notificationRows, notificationsFailed: false };
+    } catch (error) {
+      // Only the comment id and the database error code: the driver's message carries the text.
+      logger.warn('Comment notifications were not written', {
+        commentId,
+        code: postgresErrorOf(error)?.code ?? 'unknown',
+      });
+      return { notifications: [], notificationsFailed: true };
+    }
+  }
+
+  /**
+   * Creates a comment and, in the same transaction, the notifications decided for it. The
+   * notifications are written inside a savepoint: if writing them fails they are all dropped and
+   * the comment is still committed, so notifying never fails a comment. Every query runs on the
+   * transaction handle; the recipients were resolved before it was opened.
+   */
+  async createCommentWithNotifications(
+    comment: InsertComment,
+    drafts: Array<Omit<InsertNotification, 'relatedCommentId'>>
+  ): Promise<{ comment: Comment; notifications: Notification[]; notificationsFailed: boolean }> {
+    return this.db.transaction(async (tx: any) => {
+      const [created] = await tx.insert(comments).values(comment).returning();
+      return {
+        comment: created,
+        ...(await this.writeCommentNotifications(tx, created.id, drafts)),
+      };
+    });
+  }
+
+  /**
+   * Updates a comment's text and, in the same transaction, writes the `mention` notifications for
+   * mentions the edit added (decided by the caller). Notifications are never rewritten on edit:
+   * those already sent stay as they were. Same savepoint rule as `createCommentWithNotifications`.
+   */
+  async updateCommentWithNotifications(
+    id: number,
+    changes: UpdateComment,
+    drafts: Array<Omit<InsertNotification, 'relatedCommentId'>>
+  ): Promise<{
+    comment: Comment | undefined;
+    notifications: Notification[];
+    notificationsFailed: boolean;
+  }> {
+    return this.db.transaction(async (tx: any) => {
+      const [updated] = await tx
+        .update(comments)
+        .set(changes)
+        .where(eq(comments.id, id))
+        .returning();
+      if (!updated) return { comment: undefined, notifications: [], notificationsFailed: false };
+      return { comment: updated, ...(await this.writeCommentNotifications(tx, id, drafts)) };
+    });
+  }
+
   async getTeams(): Promise<Team[]> {
     return this.db.select().from(teams).where(eq(teams.isActive, true)).orderBy(asc(teams.order));
   }
@@ -2074,7 +2646,8 @@ export class DBStorage {
 
   /** Creates a team in `organizationId` with no owner (issue #124 X1: the caller picks the org). */
   async createTeam(team: InsertTeam, organizationId: number): Promise<Team> {
-    const teamValues = { ...team, organizationId };
+    // A team is created with "members can edit team pages" on, whatever the input says (WP7)
+    const teamValues = { ...team, organizationId, membersCanEdit: true };
     if (teamValues.password) {
       teamValues.password = await bcrypt.hash(teamValues.password, 10);
     }
@@ -2089,7 +2662,8 @@ export class DBStorage {
   async createTeamWithOwner(team: InsertTeam, creatorUserId: number): Promise<Team> {
     const organizationId = await this.getUserOrganizationId(creatorUserId);
     if (organizationId === null) throw new OrganizationRequiredError();
-    const teamValues = { ...team, organizationId };
+    // A team is created with "members can edit team pages" on, whatever the input says (WP7)
+    const teamValues = { ...team, organizationId, membersCanEdit: true };
     if (teamValues.password) {
       teamValues.password = await bcrypt.hash(teamValues.password, 10);
     }
@@ -2138,8 +2712,20 @@ export class DBStorage {
     }
   }
 
-  async verifyTeamPassword(teamName: string, password: string): Promise<boolean> {
-    const team = await this.getTeamByName(teamName);
+  /**
+   * Whether `password` is the password of the team named `teamName` in `organizationId`. A team
+   * of another organization, a missing team and a team without a password all answer false.
+   */
+  async verifyTeamPassword(
+    teamName: string,
+    password: string,
+    organizationId: number
+  ): Promise<boolean> {
+    const [team] = await this.db
+      .select({ password: teams.password })
+      .from(teams)
+      .where(and(eq(teams.name, teamName), eq(teams.organizationId, organizationId)))
+      .limit(1);
     if (!team || !team.password) return false;
     return bcrypt.compare(password, team.password);
   }
@@ -2327,7 +2913,9 @@ export class DBStorage {
         EXISTS (SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id
           WHERE tm.user_id = u.id AND t.organization_id <> ${organizationId}) AS team_memberships,
         EXISTS (SELECT 1 FROM wiki_pages w
-          WHERE w.author = u.email AND w.organization_id <> ${organizationId}) AS authored_pages,
+          WHERE w.organization_id <> ${organizationId}
+            AND (w.created_by_user_id = u.id
+                 OR (w.created_by_user_id IS NULL AND w.author = u.email))) AS authored_pages,
         EXISTS (SELECT 1 FROM page_permissions pp JOIN wiki_pages w ON w.id = pp.page_id
           WHERE pp.entity_type = 'user' AND pp.entity_id = u.id
             AND w.organization_id <> ${organizationId}) AS page_grants,
@@ -2722,6 +3310,8 @@ export class DBStorage {
               eq(organizationMembers.userId, targetUserId)
             )
           );
+        // Invitations the target could no longer create go with the role.
+        await this.revokeInvitationsBeyondRole(tx, organizationId, targetUserId, requested);
       }
       return { ok: true as const, value: { userId: targetUserId, role: requested } };
     });
@@ -2751,19 +3341,33 @@ export class DBStorage {
       });
       if (!decision.ok) return decision;
 
-      const soleOwnerTeams = await tx
-        .select({ id: teams.id, name: teams.name, displayName: teams.displayName })
+      // The target's teams, locked in id order after the organization lock (team paths never take
+      // an organization lock, so this order cannot deadlock). Their owners are read once the
+      // locks are held, so a change made under a team lock is either finished or waits.
+      const targetTeams: Array<{ id: number; role: string }> = await tx
+        .select({ id: teams.id, role: teamMembers.role })
         .from(teams)
         .innerJoin(teamMembers, eq(teamMembers.teamId, teams.id))
-        .where(
-          and(
-            eq(teams.organizationId, organizationId),
-            eq(teamMembers.userId, targetUserId),
-            eq(teamMembers.role, 'owner'),
-            sql`(select count(*) from team_members o where o.team_id = ${teams.id} and o.role = 'owner') = 1`
-          )
-        )
+        .where(and(eq(teams.organizationId, organizationId), eq(teamMembers.userId, targetUserId)))
         .orderBy(asc(teams.id));
+      await this.lockTeamsInTransaction(
+        tx,
+        targetTeams.map((team) => Number(team.id))
+      );
+      const ownedTeamIds = (
+        await tx
+          .select({ id: teams.id })
+          .from(teams)
+          .innerJoin(teamMembers, eq(teamMembers.teamId, teams.id))
+          .where(
+            and(
+              eq(teams.organizationId, organizationId),
+              eq(teamMembers.userId, targetUserId),
+              eq(teamMembers.role, 'owner')
+            )
+          )
+          .orderBy(asc(teams.id))
+      ).map((row: { id: number }) => Number(row.id));
 
       await tx
         .delete(organizationMembers)
@@ -2773,6 +3377,7 @@ export class DBStorage {
             eq(organizationMembers.userId, targetUserId)
           )
         );
+      await this.revokeInvitationsBeyondRole(tx, organizationId, targetUserId, null);
       await tx
         .delete(teamMembers)
         .where(
@@ -2791,10 +3396,31 @@ export class DBStorage {
           )
         );
 
+      // Teams the target owned that now have no active owner who is a member of the organization
+      const ownerless: Array<{ id: number; name: string; displayName: string }> =
+        ownedTeamIds.length === 0
+          ? []
+          : await tx
+              .select({ id: teams.id, name: teams.name, displayName: teams.displayName })
+              .from(teams)
+              .where(
+                and(
+                  inArray(teams.id, ownedTeamIds),
+                  sql`NOT EXISTS (
+                    SELECT 1 FROM team_members o
+                    JOIN users u ON u.id = o.user_id
+                    JOIN organization_members om
+                      ON om.user_id = o.user_id AND om.organization_id = ${organizationId}
+                    WHERE o.team_id = ${teams.id} AND o.role = 'owner' AND u.is_active = true
+                  )`
+                )
+              )
+              .orderBy(asc(teams.id));
+
       return {
         ok: true as const,
         value: {
-          teamsLeftWithoutOwner: soleOwnerTeams.map((row: any) => ({
+          teamsLeftWithoutOwner: ownerless.map((row: any) => ({
             id: Number(row.id),
             name: row.name,
             displayName: row.displayName,
@@ -2896,6 +3522,462 @@ export class DBStorage {
 
   // ---- end X1c P5 ----
 
+  // ---- X1d: invitations and acceptance (organization-invitation-routes.ts) ----
+  //
+  // Every write runs in withOrganizationLocks on the invitation's organization, and decides from
+  // values read through its handle after the lock is taken. The invitation row is read again
+  // FOR UPDATE inside the lock, so two requests holding the same token are serialized and only
+  // the first finds it pending.
+
+  /**
+   * Revokes the pending invitations `userId` created in this organization that a member holding
+   * `role` (null: no longer a member) could not create. Runs inside the same organization lock as
+   * the change of role or removal, so a later promotion cannot revive them.
+   */
+  private async revokeInvitationsBeyondRole(
+    tx: OrganizationTx,
+    organizationId: number,
+    userId: number,
+    role: OrganizationRole | null
+  ): Promise<void> {
+    const allowed: string[] = role === null ? [] : grantableInvitationRoles(role);
+    await tx.execute(sql`
+      UPDATE organization_invitations SET revoked_at = now()
+       WHERE organization_id = ${organizationId} AND created_by_user_id = ${userId}
+         AND accepted_at IS NULL AND revoked_at IS NULL
+         AND role <> ALL (${sql.raw(allowed.length === 0 ? `ARRAY[]::text[]` : `ARRAY[${allowed.map((r) => `'${r}'`).join(',')}]::text[]`)})
+    `);
+  }
+
+  private invitationStateFromRow(row: any): InvitationState {
+    const creatorRole =
+      row.creator_role === null || row.creator_role === undefined
+        ? null
+        : normalizeOrganizationRole(row.creator_role);
+    return {
+      organizationId: Number(row.organization_id),
+      role: String(row.role),
+      email: row.email === null || row.email === undefined ? null : String(row.email),
+      status: invitationStatusOf({
+        acceptedAt: row.accepted_at,
+        revokedAt: row.revoked_at,
+        expired: row.expired === true,
+      }),
+      organizationActive: row.organization_active === true,
+      creator:
+        creatorRole !== null && row.creator_active !== null && row.creator_active !== undefined
+          ? { role: creatorRole, isActive: row.creator_active === true }
+          : null,
+    };
+  }
+
+  /**
+   * The invitation whose token has this hash, with its creator's membership in its organization.
+   * The stored hash is compared to the given one in constant time once more after the lookup.
+   * Pass the handle of withOrganizationLocks to read FOR UPDATE inside it.
+   */
+  private async readInvitationByHash(
+    tokenHash: string,
+    executor: OrganizationExecutor,
+    lock: boolean
+  ): Promise<InvitationRead | null> {
+    const result = await executor.execute(sql`
+      SELECT i.id, i.organization_id, i.email, i.role, i.token_hash, i.accepted_at, i.revoked_at,
+             (i.expires_at <= now()) AS expired,
+             o.is_active AS organization_active, o.name AS organization_name,
+             cm.role AS creator_role, cu.is_active AS creator_active
+        FROM organization_invitations i
+        JOIN organizations o ON o.id = i.organization_id
+        LEFT JOIN users cu ON cu.id = i.created_by_user_id
+        LEFT JOIN organization_members cm
+          ON cm.user_id = i.created_by_user_id AND cm.organization_id = i.organization_id
+       WHERE i.token_hash = ${tokenHash}
+       ${lock ? sql`FOR UPDATE OF i` : sql``}
+    `);
+    const row = (result.rows as any[])[0];
+    if (!row || !digestsEqual(String(row.token_hash), tokenHash)) return null;
+    return {
+      id: Number(row.id),
+      organizationName: String(row.organization_name),
+      state: this.invitationStateFromRow(row),
+    };
+  }
+
+  /** The organization an invitation token belongs to, to take its lock; null for an unknown token. */
+  private async invitationOrganizationId(tokenHash: string): Promise<number | null> {
+    const [row] = await this.db
+      .select({ organizationId: organizationInvitations.organizationId })
+      .from(organizationInvitations)
+      .where(eq(organizationInvitations.tokenHash, tokenHash))
+      .limit(1);
+    return row ? Number(row.organizationId) : null;
+  }
+
+  /** Marks a pending invitation used by this account. False when it was not pending after all. */
+  private async consumeInvitation(
+    tx: OrganizationTx,
+    invitationId: number,
+    userId: number
+  ): Promise<boolean> {
+    const result = await tx.execute(sql`
+      UPDATE organization_invitations
+         SET accepted_at = now(), accepted_by_user_id = ${userId}
+       WHERE id = ${invitationId} AND accepted_at IS NULL AND revoked_at IS NULL
+         AND expires_at > now()
+       RETURNING id
+    `);
+    return (result.rows as any[]).length === 1;
+  }
+
+  /**
+   * What the page for an invitation link may say before anything is accepted: the organization,
+   * the role and the address it was made for. Null for every token that cannot be used.
+   */
+  async previewOrganizationInvitation(token: unknown): Promise<{
+    organizationName: string;
+    role: 'member' | 'admin';
+    emailHint: string | null;
+  } | null> {
+    if (!isPlausibleInvitationToken(token)) return null;
+    const found = await this.readInvitationByHash(hashInvitationToken(token), this.db, false);
+    if (!found || !invitationUsable(found.state)) return null;
+    return {
+      organizationName: found.organizationName,
+      role: found.state.role as 'member' | 'admin',
+      // Never the whole address: the first character and the domain.
+      emailHint: found.state.email === null ? null : maskInvitationEmail(found.state.email),
+    };
+  }
+
+  /**
+   * Creates an invitation inside the organization lock. The actor's role is read again through
+   * the handle: an admin may invite a member, an owner a member or an admin, nobody an owner.
+   * Returns the token, which is not stored and cannot be read again.
+   */
+  async createOrganizationInvitation(
+    organizationId: number,
+    actorUserId: number,
+    input: { email: string | null; role: 'member' | 'admin'; expiresInDays: number }
+  ): Promise<
+    InvitationMutationResult<{
+      invitation: InvitationListRow;
+      token: string;
+      organizationName: string;
+      inviterName: string;
+    }>
+  > {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      const decision = decideInvitationCreate({
+        actor: { role: membership.role, isActive: true },
+        role: input.role,
+      });
+      if (!decision.ok) return decision;
+      const organization = await this.getOrganization(organizationId, tx);
+      if (!organization) return ORG_NO_ORGANIZATION;
+      if (!organization.isActive) {
+        return {
+          ok: false as const,
+          status: 403,
+          body: { code: 'organization_inactive', message: 'The organization is switched off' },
+        };
+      }
+
+      const email = input.email === null ? null : input.email.trim().toLowerCase();
+      if (email !== null) {
+        const existing = await tx.execute(sql`
+          SELECT 1 FROM users u
+            JOIN organization_members m ON m.user_id = u.id
+           WHERE lower(u.email) = ${email} AND m.organization_id = ${organizationId}
+           LIMIT 1
+        `);
+        if ((existing.rows as any[]).length > 0) {
+          return {
+            ok: false as const,
+            status: 409,
+            body: { code: 'already_member', message: 'This address already belongs to a member' },
+          };
+        }
+      }
+      const pending = await tx.execute(sql`
+        SELECT count(*)::int AS n FROM organization_invitations
+         WHERE organization_id = ${organizationId}
+           AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+      `);
+      if (Number((pending.rows as any[])[0]?.n ?? 0) >= MAX_PENDING_INVITATIONS) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: { code: 'too_many_pending', message: 'Too many pending invitations' },
+        };
+      }
+
+      const token = generateInvitationToken();
+      const inserted = await tx.execute(sql`
+        INSERT INTO organization_invitations
+          (organization_id, email, role, token_hash, created_by_user_id, expires_at)
+        VALUES (${organizationId}, ${email}, ${input.role}, ${hashInvitationToken(token)},
+                ${actorUserId}, now() + make_interval(days => ${input.expiresInDays}))
+        RETURNING id
+      `);
+      const id = Number((inserted.rows as any[])[0].id);
+      const [row] = await this.listInvitationRows(tx, organizationId, id);
+      const [inviter] = await tx
+        .select({ name: users.name })
+        .from(users)
+        .where(eq(users.id, actorUserId))
+        .limit(1);
+      return {
+        ok: true as const,
+        value: {
+          invitation: row,
+          token,
+          organizationName: organization.name,
+          inviterName: inviter?.name ?? '',
+        },
+      };
+    });
+  }
+
+  private async listInvitationRows(
+    executor: OrganizationExecutor,
+    organizationId: number,
+    onlyId?: number
+  ): Promise<InvitationListRow[]> {
+    const result = await executor.execute(sql`
+      SELECT i.id, i.email, i.role, i.created_at, i.expires_at, i.accepted_at, i.revoked_at,
+             (i.expires_at <= now()) AS expired,
+             cu.name AS created_by_name, au.name AS accepted_by_name
+        FROM organization_invitations i
+        LEFT JOIN users cu ON cu.id = i.created_by_user_id
+        LEFT JOIN users au ON au.id = i.accepted_by_user_id
+       WHERE i.organization_id = ${organizationId}
+         ${onlyId === undefined ? sql`` : sql`AND i.id = ${onlyId}`}
+       ORDER BY i.created_at DESC, i.id DESC
+       LIMIT 500
+    `);
+    return (result.rows as any[]).map((row) => ({
+      id: Number(row.id),
+      email: row.email === null ? null : String(row.email),
+      role: row.role === 'admin' ? 'admin' : 'member',
+      status: invitationStatusOf({
+        acceptedAt: row.accepted_at,
+        revokedAt: row.revoked_at,
+        expired: row.expired === true,
+      }),
+      createdAt: new Date(row.created_at),
+      expiresAt: new Date(row.expires_at),
+      createdByName: row.created_by_name ?? null,
+      acceptedAt: row.accepted_at ? new Date(row.accepted_at) : null,
+      acceptedByName: row.accepted_by_name ?? null,
+      revokedAt: row.revoked_at ? new Date(row.revoked_at) : null,
+    }));
+  }
+
+  /** The organization's invitations, newest first. Never includes a token or its hash. */
+  async listOrganizationInvitations(organizationId: number): Promise<InvitationListRow[]> {
+    return this.listInvitationRows(this.db, organizationId);
+  }
+
+  /**
+   * Revokes a pending invitation of this organization inside its lock. An invitation of another
+   * organization is not found. An admin may revoke invitations for members only.
+   */
+  async revokeOrganizationInvitation(
+    organizationId: number,
+    actorUserId: number,
+    invitationId: number
+  ): Promise<InvitationMutationResult<{ id: number }>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const result = await tx.execute(sql`
+        SELECT id, role, accepted_at, revoked_at, (expires_at <= now()) AS expired
+          FROM organization_invitations
+         WHERE id = ${invitationId} AND organization_id = ${organizationId}
+         FOR UPDATE
+      `);
+      const row = (result.rows as any[])[0];
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      const decision = decideInvitationRevoke({
+        actor:
+          membership && membership.organizationId === organizationId
+            ? { role: membership.role, isActive: true }
+            : null,
+        invitationRole: row ? String(row.role) : 'member',
+        status: row
+          ? invitationStatusOf({
+              acceptedAt: row.accepted_at,
+              revokedAt: row.revoked_at,
+              expired: row.expired === true,
+            })
+          : null,
+      });
+      if (!decision.ok) return decision;
+      await tx.execute(sql`
+        UPDATE organization_invitations SET revoked_at = now()
+         WHERE id = ${invitationId} AND accepted_at IS NULL AND revoked_at IS NULL
+      `);
+      return { ok: true as const, value: { id: invitationId } };
+    });
+  }
+
+  /**
+   * An existing account accepts an invitation. Decided inside the invitation's organization lock
+   * from the invitation row, the account row and the account's membership as they are then (see
+   * decideInvitationAcceptance); the membership starts without AI access. An account already in
+   * the organization uses the invitation up and nothing else changes; an account in another
+   * organization changes nothing and does not use the invitation up.
+   */
+  async acceptOrganizationInvitation(
+    token: unknown,
+    userId: number
+  ): Promise<AcceptInvitationResult> {
+    if (!isPlausibleInvitationToken(token)) return { kind: 'invalid' };
+    const tokenHash = hashInvitationToken(token);
+    const organizationId = await this.invitationOrganizationId(tokenHash);
+    if (organizationId === null) return { kind: 'invalid' };
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const invitation = await this.readInvitationByHash(tokenHash, tx, true);
+      const [account] = await tx
+        .select({ id: users.id, email: users.email, isActive: users.isActive })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update');
+      const [membership] = await tx
+        .select({ organizationId: organizationMembers.organizationId })
+        .from(organizationMembers)
+        .where(eq(organizationMembers.userId, userId))
+        .limit(1);
+      if (!invitation || !invitationUsable(invitation.state)) return { kind: 'invalid' as const };
+      if (!account) return { kind: 'account_inactive' as const };
+      let decision = decideInvitationAcceptance({
+        invitation: invitation.state,
+        accepter: {
+          isActive: account.isActive === true,
+          email: account.email,
+          organizationId: membership ? Number(membership.organizationId) : null,
+        },
+      });
+      if (decision.kind === 'join') {
+        const placed = await tx
+          .insert(organizationMembers)
+          .values({
+            organizationId,
+            userId,
+            role: decision.role,
+            // Invited members start without AI access; an owner or admin grants it.
+            aiAllowed: false,
+          })
+          .onConflictDoNothing({ target: organizationMembers.userId })
+          .returning({ id: organizationMembers.id });
+        if (placed.length === 0) {
+          // The account was placed elsewhere since it was read: nothing is changed.
+          const [now] = await tx
+            .select({ organizationId: organizationMembers.organizationId })
+            .from(organizationMembers)
+            .where(eq(organizationMembers.userId, userId))
+            .limit(1);
+          decision = {
+            kind:
+              Number(now?.organizationId) === organizationId
+                ? 'already_member'
+                : 'other_organization',
+          };
+        }
+      }
+      if (decision.kind === 'join' || decision.kind === 'already_member') {
+        if (!(await this.consumeInvitation(tx, invitation.id, userId))) {
+          // Not pending after all: undo the placement above by rolling the transaction back.
+          throw new InvitationNotPending();
+        }
+      }
+      switch (decision.kind) {
+        case 'join':
+          return {
+            kind: 'joined' as const,
+            organizationId,
+            organizationName: invitation.organizationName,
+            role: decision.role,
+          };
+        case 'already_member':
+          return {
+            kind: 'already_member' as const,
+            organizationId,
+            organizationName: invitation.organizationName,
+          };
+        default:
+          return decision;
+      }
+    }).catch((error) => {
+      if (error instanceof InvitationNotPending) return { kind: 'invalid' as const };
+      throw error;
+    });
+  }
+
+  /**
+   * Creates an account that joins the invitation's organization with the invited role, in one
+   * transaction under that organization's lock: the account, its membership (without AI access)
+   * and the use of the invitation commit together or not at all. The address of an account that
+   * exists is refused without using the invitation up. With `requireVerifiedEmail` (social
+   * sign-in), an invitation made for an address is accepted only when the provider verified it.
+   */
+  async registerWithOrganizationInvitation(
+    token: unknown,
+    values: typeof users.$inferInsert,
+    options: { emailVerified?: boolean } = {}
+  ): Promise<RegisterWithInvitationResult> {
+    if (!isPlausibleInvitationToken(token)) return { kind: 'invalid' };
+    const tokenHash = hashInvitationToken(token);
+    const organizationId = await this.invitationOrganizationId(tokenHash);
+    if (organizationId === null) return { kind: 'invalid' };
+    try {
+      return await this.withOrganizationLocks([organizationId], async (tx) => {
+        const invitation = await this.readInvitationByHash(tokenHash, tx, true);
+        const decision = decideInvitationRegistration({
+          invitation: invitation?.state ?? null,
+          email: values.email,
+        });
+        if (!invitation || decision.kind === 'invalid') return { kind: 'invalid' as const };
+        if (
+          decision.kind === 'email_mismatch' ||
+          (options.emailVerified === false && invitation.state.email !== null)
+        ) {
+          return { kind: 'email_mismatch' as const };
+        }
+        // Organization lock (held) first, then the address lock; see lockAddressAndCheckTaken.
+        if (await lockAddressAndCheckTaken(tx, values.email)) {
+          return { kind: 'email_taken' as const };
+        }
+        const [user] = await tx.insert(users).values(values).returning();
+        await tx.insert(organizationMembers).values({
+          organizationId,
+          userId: user.id,
+          role: decision.role,
+          aiAllowed: false,
+        });
+        if (!(await this.consumeInvitation(tx, invitation.id, user.id))) {
+          throw new InvitationNotPending();
+        }
+        return {
+          kind: 'registered' as const,
+          user,
+          organizationId,
+          role: decision.role,
+        };
+      });
+    } catch (error) {
+      if (error instanceof InvitationNotPending) return { kind: 'invalid' };
+      // Another sign-up took the address between the check and the insert.
+      const violation = postgresErrorOf(error);
+      if (violation?.code === '23505' && /email/.test(violation.constraint ?? '')) {
+        return { kind: 'email_taken' };
+      }
+      throw error;
+    }
+  }
+
+  // ---- end X1d ----
+
   /**
    * The organization a new page belongs to: its team's, or for a team-less page its creator's.
    * Throws OrganizationRequiredError when neither gives one, so a page never lands in an
@@ -2921,51 +4003,25 @@ export class DBStorage {
    * Get all team IDs that a user belongs to, among the teams of the user's own organization
    * (issue #124 X1): a membership row in another organization's team never counts, so every
    * team-scoped check built on this stays inside the organization. A user in no organization
-   * belongs to no team. First checks the team_members RBAC table; falls back to legacy members
-   * table.
+   * belongs to no team. Team membership is the team_members table and nothing else: a
+   * directory (`members`) row names a person and grants no access.
    */
   async getUserTeamIds(userId: number): Promise<number[]> {
     const organizationId = await this.getUserOrganizationId(userId);
     if (organizationId === null) return [];
 
-    // Primary: team_members table (RBAC)
-    const tmRecords = await this.db
+    const records = await this.db
       .select({ teamId: teamMembers.teamId })
       .from(teamMembers)
       .innerJoin(teams, eq(teams.id, teamMembers.teamId))
       .where(and(eq(teamMembers.userId, userId), eq(teams.organizationId, organizationId)));
-
-    if (tmRecords.length > 0) {
-      return tmRecords.map((r: { teamId: number }) => r.teamId);
-    }
-
-    // Fallback: legacy members table (email-based matching)
-    const user = await this.db.select().from(users).where(eq(users.id, userId));
-    if (user.length === 0) return [];
-
-    const userEmail = user[0].email;
-
-    const memberRecords = await this.db
-      .select({ teamId: members.teamId })
-      .from(members)
-      .innerJoin(teams, eq(teams.id, members.teamId))
-      .where(
-        and(
-          eq(members.email, userEmail),
-          eq(members.isActive, true),
-          eq(teams.organizationId, organizationId)
-        )
-      );
-
-    return memberRecords
-      .map((m: { teamId: number | null }) => m.teamId)
-      .filter((id: number | null): id is number => id !== null);
+    return records.map((r: { teamId: number }) => r.teamId);
   }
 
   /**
-   * Get user's role in a specific team from team_members table.
-   * Returns the role ('owner' | 'admin' | 'member') or null if not a member. A team outside the
-   * user's organization always gives null (issue #124 X1).
+   * Get user's role in a specific team from the team_members table: 'owner' | 'admin' |
+   * 'member', or null if not a member. A team outside the user's organization always gives null
+   * (issue #124 X1). A directory (`members`) row is not a membership.
    */
   async getUserTeamRole(userId: number, teamId: number): Promise<TeamRole | null> {
     const organizationId = await this.getUserOrganizationId(userId);
@@ -2977,27 +4033,7 @@ export class DBStorage {
       .select({ role: teamMembers.role })
       .from(teamMembers)
       .where(and(eq(teamMembers.userId, userId), eq(teamMembers.teamId, teamId)));
-
-    if (record.length > 0) {
-      return record[0].role as TeamRole;
-    }
-
-    // Fallback: if user is in legacy members table, treat as 'member' role
-    const user = await this.db.select().from(users).where(eq(users.id, userId));
-    if (user.length === 0) return null;
-
-    const memberRecord = await this.db
-      .select({ id: members.id })
-      .from(members)
-      .where(
-        and(
-          eq(members.email, user[0].email),
-          eq(members.teamId, teamId),
-          eq(members.isActive, true)
-        )
-      );
-
-    return memberRecord.length > 0 ? 'member' : null;
+    return record.length > 0 ? normalizeTeamRole(record[0].role) : null;
   }
 
   /**
@@ -3018,6 +4054,452 @@ export class DBStorage {
       })
       .returning();
     return result[0];
+  }
+
+  // ---- WP2: team members (team-membership-routes.ts) ----
+
+  /**
+   * The role rules for changing a team member's role. Pure: the caller reads the actor, the
+   * target and the owner count inside the team lock and passes them in. They mirror
+   * decideOrganizationRoleChange: only an owner grants or changes `owner`, an admin cannot change
+   * another admin, nobody raises their own role, the last active owner stays. The actor is
+   * checked first (a non-member and a plain member get the same answer, so nothing is revealed
+   * about a team the caller is not in), then the target.
+   */
+  static decideTeamRoleChange(input: {
+    actor: TeamMemberState | null;
+    target: TeamMemberState | null;
+    requested: TeamRole;
+    /** Active owners of the team, the target included when it is one. */
+    activeOwnerCount: number;
+  }): TeamDecision {
+    const { actor, target, requested } = input;
+    if (!actor || !isTeamManager(actor.role)) return TEAM_MANAGER_REQUIRED;
+    if (!target) return TEAM_MEMBER_NOT_FOUND;
+    if ((target.role === 'owner' || requested === 'owner') && actor.role !== 'owner') {
+      return refuseOrganization(403, 'Only a team owner can grant or change the owner role');
+    }
+    if (target.role === 'admin' && target.userId !== actor.userId && actor.role !== 'owner') {
+      return refuseOrganization(403, 'Only a team owner can change an admin');
+    }
+    if (target.userId === actor.userId && TEAM_ROLE_RANK[requested] > TEAM_ROLE_RANK[target.role]) {
+      return refuseOrganization(403, 'You cannot raise your own role');
+    }
+    if (requested === target.role) return { ok: true, write: false };
+    if (target.role === 'owner' && lastActiveOwner(input.activeOwnerCount, target)) {
+      return TEAM_LAST_OWNER_DEMOTION;
+    }
+    return { ok: true, write: true };
+  }
+
+  /**
+   * The role rules for taking a member out of a team, same contract as decideTeamRoleChange.
+   * `leaving` is a member removing their own row (DELETE .../memberships/me): any member may,
+   * except the last active owner. Otherwise the actor must be an owner or admin; only an owner
+   * removes an owner or another admin.
+   */
+  static decideTeamMemberRemoval(input: {
+    actor: TeamMemberState | null;
+    target: TeamMemberState | null;
+    leaving: boolean;
+    activeOwnerCount: number;
+  }): TeamDecision {
+    const { actor, target } = input;
+    if (input.leaving) {
+      if (!actor) return TEAM_MEMBER_NOT_FOUND;
+      if (actor.role === 'owner' && lastActiveOwner(input.activeOwnerCount, actor)) {
+        return TEAM_LAST_OWNER_REMOVAL;
+      }
+      return { ok: true, write: true };
+    }
+    if (!actor || !isTeamManager(actor.role)) return TEAM_MANAGER_REQUIRED;
+    if (!target) return TEAM_MEMBER_NOT_FOUND;
+    if (target.role === 'owner' && actor.role !== 'owner') {
+      return refuseOrganization(403, 'Only an owner can remove another owner');
+    }
+    if (target.role === 'admin' && target.userId !== actor.userId && actor.role !== 'owner') {
+      return refuseOrganization(403, 'Only an owner can remove an admin');
+    }
+    if (target.role === 'owner' && lastActiveOwner(input.activeOwnerCount, target)) {
+      return TEAM_LAST_OWNER_REMOVAL;
+    }
+    return { ok: true, write: true };
+  }
+
+  /**
+   * The role rule for admitting an account to a team: the actor must be an active owner or admin
+   * of it. Pure, like the decisions above; the caller reads the actor inside the team lock.
+   */
+  static decideTeamAdmission(input: { actor: TeamMemberState | null }): TeamDecision {
+    const { actor } = input;
+    if (!actor || !isTeamManager(actor.role)) return TEAM_MANAGER_REQUIRED;
+    return { ok: true, write: true };
+  }
+
+  /**
+   * Runs fn in a transaction after taking pg_advisory_xact_lock(hashtextextended('team-members:' ||
+   * teamId, 0)). Every change to team_members that depends on who else is in the team (roles,
+   * removal, leaving, admission) goes through this. Same contract as withOrganizationLocks: every
+   * read and write the decision depends on goes through the handle fn receives; a wait longer than
+   * the lock timeout throws TeamBusyError.
+   */
+  async withTeamLock<T>(
+    teamId: number,
+    fn: (tx: OrganizationTx) => Promise<T>,
+    options: { lockTimeoutMs?: number } = {}
+  ): Promise<T> {
+    const timeoutMs = options.lockTimeoutMs ?? TEAM_LOCK_TIMEOUT_MS;
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new Error('lockTimeoutMs must be a positive integer');
+    }
+    try {
+      return await this.db.transaction(async (tx: OrganizationTx) => {
+        await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${timeoutMs}ms'`));
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${'team-members:' + teamId}, 0))`
+        );
+        await tx.execute(sql`SET LOCAL lock_timeout = 0`);
+        return fn(tx);
+      });
+    } catch (error) {
+      if (postgresErrorOf(error)?.code === '55P03') throw new TeamBusyError();
+      throw error;
+    }
+  }
+
+  /**
+   * Takes the team locks of `teamIds` (ascending id order) inside a transaction that is already
+   * open, for a caller that holds an organization lock (removeOrganizationMember). The wait is
+   * bounded like withTeamLock; a timeout surfaces as the caller's busy error.
+   */
+  private async lockTeamsInTransaction(tx: OrganizationTx, teamIds: number[]): Promise<void> {
+    if (teamIds.length === 0) return;
+    await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${TEAM_LOCK_TIMEOUT_MS}ms'`));
+    for (const id of [...new Set(teamIds)].sort((a, b) => a - b)) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${'team-members:' + id}, 0))`
+      );
+    }
+    await tx.execute(sql`SET LOCAL lock_timeout = 0`);
+  }
+
+  /**
+   * The members of a team read through the lock's handle: only accounts that are also members of
+   * the team's organization count, so a row left over from another organization is not a member.
+   */
+  private async readTeamRoles(
+    executor: OrganizationExecutor,
+    teamId: number,
+    actorUserId: number,
+    targetUserId: number
+  ): Promise<{
+    organizationId: number | null;
+    actor: TeamMemberState | null;
+    target: TeamMemberState | null;
+    activeOwnerCount: number;
+  }> {
+    const [team] = await executor
+      .select({ organizationId: teams.organizationId })
+      .from(teams)
+      .where(eq(teams.id, teamId))
+      .limit(1);
+    if (!team) return { organizationId: null, actor: null, target: null, activeOwnerCount: 0 };
+    const rows = await executor
+      .select({
+        userId: teamMembers.userId,
+        role: teamMembers.role,
+        isActive: users.isActive,
+      })
+      .from(teamMembers)
+      .innerJoin(users, eq(users.id, teamMembers.userId))
+      .innerJoin(
+        organizationMembers,
+        and(
+          eq(organizationMembers.userId, teamMembers.userId),
+          eq(organizationMembers.organizationId, team.organizationId)
+        )
+      )
+      .where(eq(teamMembers.teamId, teamId));
+    const states: TeamMemberState[] = rows.map((row: any) => ({
+      userId: Number(row.userId),
+      role: normalizeTeamRole(row.role),
+      isActive: row.isActive === true,
+    }));
+    const find = (id: number) => states.find((state) => state.userId === id) ?? null;
+    const actor = find(actorUserId);
+    return {
+      organizationId: Number(team.organizationId),
+      actor: actor && actor.isActive ? actor : null,
+      target: find(targetUserId),
+      activeOwnerCount: states.filter((state) => state.role === 'owner' && state.isActive).length,
+    };
+  }
+
+  /**
+   * Changes one team member's role inside the team lock. The actor's role, the target's role and
+   * the owner count are read after the lock is taken and the answer follows
+   * decideTeamRoleChange. `demoted` says the new role is lower than the old one.
+   */
+  async changeTeamMemberRole(
+    teamId: number,
+    actorUserId: number,
+    targetUserId: number,
+    requested: TeamRole
+  ): Promise<
+    TeamMutationResult<{ teamId: number; userId: number; role: TeamRole; demoted: boolean }>
+  > {
+    return this.withTeamLock(teamId, async (tx) => {
+      const state = await this.readTeamRoles(tx, teamId, actorUserId, targetUserId);
+      const decision = DBStorage.decideTeamRoleChange({ ...state, requested });
+      if (!decision.ok) return decision;
+      const previous = state.target!.role;
+      if (decision.write) {
+        await tx
+          .update(teamMembers)
+          .set({ role: requested })
+          .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, targetUserId)));
+      }
+      return {
+        ok: true as const,
+        value: {
+          teamId,
+          userId: targetUserId,
+          role: requested,
+          demoted: decision.write && TEAM_ROLE_RANK[requested] < TEAM_ROLE_RANK[previous],
+        },
+      };
+    });
+  }
+
+  /**
+   * Takes a member out of the team inside the team lock. `leaving` is the caller removing their
+   * own row; the target is then the actor. Decided by decideTeamMemberRemoval.
+   */
+  async removeTeamMember(
+    teamId: number,
+    actorUserId: number,
+    targetUserId: number,
+    options: { leaving?: boolean } = {}
+  ): Promise<TeamMutationResult<{ userId: number }>> {
+    const leaving = options.leaving === true;
+    const subjectUserId = leaving ? actorUserId : targetUserId;
+    return this.withTeamLock(teamId, async (tx) => {
+      const state = await this.readTeamRoles(tx, teamId, actorUserId, subjectUserId);
+      const decision = DBStorage.decideTeamMemberRemoval({ ...state, leaving });
+      if (!decision.ok) return decision;
+      await tx
+        .delete(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, subjectUserId)));
+      return { ok: true as const, value: { userId: subjectUserId } };
+    });
+  }
+
+  /**
+   * Admits an existing account of the team's own organization as a plain member, inside the team
+   * lock. An unknown account and an account of another organization get the same refusal.
+   */
+  async admitTeamMember(
+    teamId: number,
+    actorUserId: number,
+    email: string
+  ): Promise<
+    TeamMutationResult<{
+      created: boolean;
+      membership: { teamId: number; userId: number; role: TeamRole };
+    }>
+  > {
+    return this.withTeamLock(teamId, async (tx) => {
+      const state = await this.readTeamRoles(tx, teamId, actorUserId, actorUserId);
+      const decision = DBStorage.decideTeamAdmission({ actor: state.actor });
+      if (!decision.ok) return decision;
+      if (!email) return refuseOrganization(400, 'Existing user email is required');
+      const notFound = refuseOrganization(404, 'Registered user not found');
+      const [account] = await tx
+        .select({ id: users.id, isActive: users.isActive })
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+      // A deactivated account is answered like an unknown one.
+      if (!account || account.isActive !== true) return notFound;
+      // The row is read FOR SHARE and held until this transaction ends: a removal of the account
+      // from the organization (removeOrganizationMember deletes this row) waits for the admission
+      // and then deletes the new membership with the rest, or has already finished and the row
+      // is gone. Lock order: this transaction takes the team lock, then this row lock; a removal
+      // takes the organization lock, the target's team locks (ascending), then deletes this row.
+      // After this read the admission asks for nothing the removal holds, so they cannot wait on
+      // each other in a circle.
+      const [membership] = await tx
+        .select({ organizationId: organizationMembers.organizationId })
+        .from(organizationMembers)
+        .where(eq(organizationMembers.userId, account.id))
+        .limit(1)
+        .for('share');
+      if (!membership || Number(membership.organizationId) !== state.organizationId) {
+        return notFound;
+      }
+      const [existing] = await tx
+        .select({ teamId: teamMembers.teamId, userId: teamMembers.userId, role: teamMembers.role })
+        .from(teamMembers)
+        .where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, account.id)))
+        .limit(1);
+      if (existing) {
+        const membership = { ...existing, role: normalizeTeamRole(existing.role) };
+        return { ok: true as const, value: { created: false, membership } };
+      }
+      const [created] = await tx
+        .insert(teamMembers)
+        .values({ teamId, userId: account.id, role: 'member', invitedBy: actorUserId })
+        .returning({
+          teamId: teamMembers.teamId,
+          userId: teamMembers.userId,
+          role: teamMembers.role,
+        });
+      return {
+        ok: true as const,
+        value: { created: true, membership: { ...created, role: normalizeTeamRole(created.role) } },
+      };
+    });
+  }
+
+  /**
+   * Turns the team's "members can edit team pages" setting on or off, inside the team lock. The
+   * actor's role is read after the lock is taken, through the lock's handle: only an active owner
+   * or admin of the team (a member of the team's own organization) may, anyone else, a team that
+   * does not exist included, gets the same refusal. `changed` says the value differs from the
+   * stored one (nothing is written otherwise); `memberIds` are the team's members, whose open
+   * realtime sessions must re-check their page access after a change.
+   */
+  async setTeamMembersCanEdit(
+    teamId: number,
+    actorUserId: number,
+    value: boolean,
+    options: { lockTimeoutMs?: number } = {}
+  ): Promise<TeamMutationResult<{ team: Team; changed: boolean; memberIds: number[] }>> {
+    return this.withTeamLock(
+      teamId,
+      async (tx) => {
+        const state = await this.readTeamRoles(tx, teamId, actorUserId, actorUserId);
+        const decision = DBStorage.decideTeamAdmission({ actor: state.actor });
+        if (!decision.ok) return decision;
+        const [current] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+        if (!current) return TEAM_MANAGER_REQUIRED;
+        const changed = current.membersCanEdit !== value;
+        const [team] = changed
+          ? await tx
+              .update(teams)
+              .set({ membersCanEdit: value, updatedAt: new Date() })
+              .where(eq(teams.id, teamId))
+              .returning()
+          : [current];
+        const members = await tx
+          .select({ userId: teamMembers.userId })
+          .from(teamMembers)
+          .where(eq(teamMembers.teamId, teamId));
+        return {
+          ok: true as const,
+          value: {
+            team,
+            changed,
+            memberIds: members.map((row: { userId: number }) => Number(row.userId)),
+          },
+        };
+      },
+      options
+    );
+  }
+
+  /**
+   * The members of a team, highest role first, then by name. Only accounts that are also members
+   * of the team's organization are listed.
+   */
+  async listTeamMembers(teamId: number): Promise<
+    Array<{
+      userId: number;
+      name: string;
+      email: string;
+      role: TeamRole;
+      isActive: boolean;
+      joinedAt: Date;
+    }>
+  > {
+    const rows = await this.db
+      .select({
+        userId: teamMembers.userId,
+        name: users.name,
+        email: users.email,
+        role: teamMembers.role,
+        isActive: users.isActive,
+        joinedAt: teamMembers.joinedAt,
+      })
+      .from(teamMembers)
+      .innerJoin(teams, eq(teams.id, teamMembers.teamId))
+      .innerJoin(users, eq(users.id, teamMembers.userId))
+      .innerJoin(
+        organizationMembers,
+        and(
+          eq(organizationMembers.userId, teamMembers.userId),
+          eq(organizationMembers.organizationId, teams.organizationId)
+        )
+      )
+      .where(eq(teamMembers.teamId, teamId));
+    return rows
+      .map((row: any) => ({
+        userId: Number(row.userId),
+        name: row.name,
+        email: row.email,
+        role: normalizeTeamRole(row.role),
+        isActive: row.isActive === true,
+        joinedAt: row.joinedAt,
+      }))
+      .sort(
+        (
+          a: { userId: number; name: string; role: TeamRole },
+          b: { userId: number; name: string; role: TeamRole }
+        ) =>
+          TEAM_ROLE_RANK[b.role] - TEAM_ROLE_RANK[a.role] ||
+          a.name.localeCompare(b.name) ||
+          a.userId - b.userId
+      );
+  }
+
+  /**
+   * Active members of the team's organization who are not in the team, for the "add member"
+   * picker. `query` matches a part of the name or the email (case-insensitive) and must be at
+   * least TEAM_CANDIDATE_MIN_QUERY_LENGTH characters once trimmed, else nothing is returned and
+   * nothing is read. At most TEAM_CANDIDATE_LIMIT rows, by name; `more` says there were further
+   * matches. Name and email only.
+   */
+  async listTeamMemberCandidates(
+    teamId: number,
+    query: string
+  ): Promise<{ candidates: Array<{ name: string; email: string }>; more: boolean }> {
+    const trimmed = query.trim();
+    if ([...trimmed].length < TEAM_CANDIDATE_MIN_QUERY_LENGTH) {
+      return { candidates: [], more: false };
+    }
+    const needle = trimmed.replace(/[\\%_]/g, (character) => `\\${character}`);
+    const result = await this.db.execute(sql`
+      SELECT u.name, u.email
+      FROM teams t
+      JOIN organization_members om ON om.organization_id = t.organization_id
+      JOIN users u ON u.id = om.user_id
+      WHERE t.id = ${teamId}
+        AND u.is_active = true
+        AND NOT EXISTS (
+          SELECT 1 FROM team_members tm WHERE tm.team_id = t.id AND tm.user_id = u.id
+        )
+        AND (u.name ILIKE ${'%' + needle + '%'} OR u.email ILIKE ${'%' + needle + '%'})
+      ORDER BY u.name, u.id
+      LIMIT ${TEAM_CANDIDATE_LIMIT + 1}
+    `);
+    const rows = (result.rows as any[]).map((row) => ({
+      name: String(row.name),
+      email: String(row.email),
+    }));
+    return {
+      candidates: rows.slice(0, TEAM_CANDIDATE_LIMIT),
+      more: rows.length > TEAM_CANDIDATE_LIMIT,
+    };
   }
 
   async getMembers(teamId?: number): Promise<Member[]> {
@@ -3602,12 +5084,14 @@ export class DBStorage {
     }
     const pageTeamId = page[0].teamId ? Number(page[0].teamId) : null;
 
-    // Check public permissions first: a page shared publicly reads for anyone
-    const publicPermission = permissions.find((p: PagePermission) => p.entityType === 'public');
-    if (
-      publicPermission &&
-      permissionLevels[publicPermission.permission as PermissionLevel] >= requiredLevel
-    ) {
+    // Check public permissions first: a page shared publicly reads for anyone. A public grant
+    // carries viewer or commenter at most: a stored editor or owner is honoured as viewer (the
+    // same rule as `readableBy` and `getReadableOrganizationMembers`: the strongest honoured level
+    // over all public rows, see strongestPublicLevel).
+    const publicLevel = strongestPublicLevel(
+      permissions.filter((p: PagePermission) => p.entityType === 'public')
+    );
+    if (publicLevel !== null && permissionLevels[publicLevel] >= requiredLevel) {
       return true;
     }
 
@@ -3638,6 +5122,17 @@ export class DBStorage {
       return true;
     }
 
+    // and, while the team's "members can edit team pages" setting is on, comment and edit. The
+    // setting gives editor at most: owner rights (permissions, delete, moving the page to
+    // another team) come from a grant or from the team's owner and admin roles only.
+    if (
+      isPageTeamMember &&
+      requiredLevel <= permissionLevels.editor &&
+      (await this.teamMembersCanEdit(pageTeamId!))
+    ) {
+      return true;
+    }
+
     // Current team owners and admins manage every page of their team, so a page never ends up
     // unmanageable when its own owner leaves the team
     if (isPageTeamMember && (await this.isTeamManager(userId, pageTeamId!))) {
@@ -3647,8 +5142,10 @@ export class DBStorage {
     // On a team page, authorship and user-specific permissions only count while the user is a
     // member of that team, so removing a member revokes them without deleting any rows
     if (pageTeamId === null || isPageTeamMember) {
-      // Check if user is the page author (implicit owner)
-      if (page.length > 0) {
+      // A page with no recorded creator (older pages) is owned by the account whose email is its
+      // author text. On a page with a recorded creator the author text decides nothing: access
+      // comes from grants and team roles only.
+      if (page.length > 0 && page[0].createdByUserId == null) {
         const user = await this.db.select().from(users).where(eq(users.id, userId));
         if (user.length > 0 && page[0].author === user[0].email) {
           return true;
@@ -3698,7 +5195,7 @@ export class DBStorage {
 
   /**
    * Whether a grant on the page may name this grantee (issue #124 X1): a user or team of the
-   * page's own organization. Public grants name nobody; other entity types are left to the
+   * page's own organization; a user must be active, and on a team page a member of that team. Public grants name nobody; other entity types are left to the
    * permission's own validation.
    */
   async isGranteeInPageOrganization(
@@ -3708,11 +5205,27 @@ export class DBStorage {
   ): Promise<boolean> {
     if (entityType !== 'user' && entityType !== 'team') return true;
     const [page] = await this.db
-      .select({ organizationId: wikiPages.organizationId })
+      .select({ organizationId: wikiPages.organizationId, teamId: wikiPages.teamId })
       .from(wikiPages)
       .where(eq(wikiPages.id, pageId));
     const id = Number(entityId);
     if (!page || !Number.isInteger(id) || id <= 0) return false;
+    if (entityType === 'user') {
+      // A deactivated account is not granted anything, and on a team page only a member of the
+      // team holds what a user grant gives
+      const [account] = await this.db
+        .select({ isActive: users.isActive })
+        .from(users)
+        .where(eq(users.id, id));
+      if (account?.isActive !== true) return false;
+      if (page.teamId) {
+        const [membership] = await this.db
+          .select({ id: teamMembers.id })
+          .from(teamMembers)
+          .where(and(eq(teamMembers.teamId, Number(page.teamId)), eq(teamMembers.userId, id)));
+        if (!membership) return false;
+      }
+    }
     const granteeOrganizationId =
       entityType === 'user'
         ? await this.getUserOrganizationId(id)
@@ -3725,6 +5238,335 @@ export class DBStorage {
    */
   async getPagePermissions(pageId: number): Promise<PagePermission[]> {
     return await this.db.select().from(pagePermissions).where(eq(pagePermissions.pageId, pageId));
+  }
+
+  /**
+   * The caller's own level on a page: the highest of owner, editor, commenter and viewer that
+   * `checkPagePermission` grants, or null for no read access and for an unknown page. Public
+   * grants count at the level they are honoured as.
+   */
+  async getPageLevel(userId: number | undefined, pageId: number): Promise<PermissionLevel | null> {
+    const [page] = await this.db
+      .select({ id: wikiPages.id })
+      .from(wikiPages)
+      .where(eq(wikiPages.id, pageId));
+    if (!page) return null;
+    if (!(await this.checkPagePermission(userId, pageId, 'viewer'))) return null;
+    for (const level of ['owner', 'editor', 'commenter'] as const) {
+      if (await this.checkPagePermission(userId, pageId, level)) return level;
+    }
+    return 'viewer';
+  }
+
+  /**
+   * Who has access to a page, by name, for the sharing dialog. Only people and teams of the
+   * page's own organization are named; a grant to an account or team of another organization is
+   * left out. `forManager` (the caller holds owner) adds the row ids, the entity ids and emails
+   * the dialog needs to change or remove a grant, and lists grants to accounts that are no longer
+   * active members (unnamed, so they can be removed). Other callers get names, levels and
+   * `isYou`, never an id or an email. A public grant reads at the level it is honoured as.
+   * Reads only, on the pool; null for an unknown or deleted page.
+   */
+  async getPageSharing(
+    pageId: number,
+    callerId: number,
+    forManager: boolean
+  ): Promise<PageSharingView | null> {
+    const [page] = await this.db
+      .select({
+        organizationId: wikiPages.organizationId,
+        teamId: wikiPages.teamId,
+      })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.id, pageId), isNull(wikiPages.deletedAt)));
+    if (!page) return null;
+    const organizationId = Number(page.organizationId);
+
+    const grants: PagePermission[] = await this.db
+      .select()
+      .from(pagePermissions)
+      .where(eq(pagePermissions.pageId, pageId))
+      .orderBy(asc(pagePermissions.id));
+
+    const userIds = grants
+      .filter((grant) => grant.entityType === 'user' && grant.entityId !== null)
+      .map((grant) => Number(grant.entityId));
+    const teamIds = [
+      ...grants
+        .filter((grant) => grant.entityType === 'team' && grant.entityId !== null)
+        .map((grant) => Number(grant.entityId)),
+      ...(page.teamId ? [Number(page.teamId)] : []),
+    ];
+
+    const people = new Map<
+      number,
+      { name: string; email: string; isActive: boolean; organizationId: number | null }
+    >();
+    if (userIds.length > 0) {
+      const rows = await this.db
+        .select({
+          id: users.id,
+          name: users.name,
+          email: users.email,
+          isActive: users.isActive,
+          organizationId: organizationMembers.organizationId,
+        })
+        .from(users)
+        .leftJoin(organizationMembers, eq(organizationMembers.userId, users.id))
+        .where(inArray(users.id, [...new Set(userIds)]));
+      for (const row of rows) {
+        people.set(Number(row.id), {
+          name: String(row.name),
+          email: String(row.email),
+          isActive: row.isActive === true,
+          organizationId: row.organizationId === null ? null : Number(row.organizationId),
+        });
+      }
+    }
+    const teamNames = new Map<number, { name: string; organizationId: number }>();
+    if (teamIds.length > 0) {
+      const rows = await this.db
+        .select({ id: teams.id, name: teams.displayName, organizationId: teams.organizationId })
+        .from(teams)
+        .where(inArray(teams.id, [...new Set(teamIds)]));
+      for (const row of rows) {
+        teamNames.set(Number(row.id), {
+          name: String(row.name),
+          organizationId: Number(row.organizationId),
+        });
+      }
+    }
+
+    // On a team page a person who is not in the team holds nothing from a user grant
+    const inPageTeam = new Set<number>();
+    if (page.teamId && userIds.length > 0) {
+      const rows = await this.db
+        .select({ userId: teamMembers.userId })
+        .from(teamMembers)
+        .where(
+          and(
+            eq(teamMembers.teamId, Number(page.teamId)),
+            inArray(teamMembers.userId, [...new Set(userIds)])
+          )
+        );
+      for (const row of rows) inPageTeam.add(Number(row.userId));
+    }
+
+    const entries: PageSharingView['entries'] = [];
+    for (const grant of grants) {
+      if (grant.entityType !== 'user' && grant.entityType !== 'team') continue;
+      if (!isPermissionLevel(grant.permission) || grant.entityId === null) continue;
+      const entityId = Number(grant.entityId);
+      if (grant.entityType === 'user') {
+        const person = people.get(entityId);
+        // Another organization's account is not named here: nothing it holds reaches this page
+        if (person && person.organizationId !== null && person.organizationId !== organizationId) {
+          continue;
+        }
+        if (person && person.organizationId === organizationId && person.isActive) {
+          // On a team page a person outside the team holds nothing from a user grant: owners see
+          // the grant marked, other readers are not shown it
+          if (page.teamId && !inPageTeam.has(entityId) && !forManager) continue;
+          entries.push({
+            entityType: 'user',
+            name: person.name,
+            permission: grant.permission,
+            isYou: entityId === callerId,
+            ...(forManager && { grantId: grant.id, entityId, email: person.email }),
+            ...(forManager && page.teamId && !inPageTeam.has(entityId) && { noEffect: true }),
+          });
+        } else if (forManager) {
+          entries.push({
+            entityType: 'user',
+            name: null,
+            permission: grant.permission,
+            isYou: false,
+            former: true,
+            grantId: grant.id,
+          });
+        }
+      } else {
+        const team = teamNames.get(entityId);
+        if (team && team.organizationId !== organizationId) continue;
+        if (team) {
+          entries.push({
+            entityType: 'team',
+            name: team.name,
+            permission: grant.permission,
+            isYou: false,
+            ...(forManager && { grantId: grant.id, entityId }),
+          });
+        } else if (forManager) {
+          entries.push({
+            entityType: 'team',
+            name: null,
+            permission: grant.permission,
+            isYou: false,
+            former: true,
+            grantId: grant.id,
+          });
+        }
+      }
+    }
+    const rank: Record<string, number> = { owner: 4, editor: 3, commenter: 2, viewer: 1 };
+    entries.sort(
+      (a, b) =>
+        rank[b.permission] - rank[a.permission] ||
+        (a.entityType === b.entityType ? 0 : a.entityType === 'user' ? -1 : 1) ||
+        String(a.name ?? '').localeCompare(String(b.name ?? ''))
+    );
+
+    let baseline: PageSharingView['baseline'];
+    if (page.teamId) {
+      baseline = {
+        kind: 'team',
+        name: teamNames.get(Number(page.teamId))?.name ?? '',
+        // What a plain member of the team holds without a grant: the team's own setting
+        level: (await this.teamMembersCanEdit(Number(page.teamId))) ? 'editor' : 'viewer',
+      };
+    } else if (grants.length === 0) {
+      baseline = { kind: 'organization', level: 'viewer' };
+    } else {
+      baseline = { kind: 'restricted' };
+    }
+
+    // The public rows decide together, as in checkPagePermission
+    const publicRows = grants.filter((grant) => grant.entityType === 'public');
+    const publicLevel = strongestPublicLevel(publicRows);
+    const rawRank: Record<string, number> = { owner: 4, editor: 3, commenter: 2, viewer: 1 };
+    const strongestStored = publicRows
+      .map((row) => row.permission)
+      .sort((a, b) => (rawRank[b] ?? 0) - (rawRank[a] ?? 0))[0];
+    const publicAccess: PageSharingView['publicAccess'] =
+      publicRows.length > 0 && publicLevel
+        ? {
+            level: publicLevel,
+            ...(forManager && {
+              grantId: publicRows[0].id,
+              ...(strongestStored !== publicLevel && { storedLevel: strongestStored }),
+            }),
+          }
+        : null;
+
+    return { baseline, publicAccess, entries };
+  }
+
+  /**
+   * The sharing dialog's search: active members and teams of the page's organization whose name
+   * (or, for people, email) contains the search, at least SHARE_CANDIDATE_MIN_QUERY_LENGTH
+   * characters, SHARE_CANDIDATE_LIMIT of each at most, and whether there were more. Never the
+   * caller, and nothing at all when the caller does not belong to the page's organization.
+   * Reads only.
+   */
+  async listPageShareCandidates(
+    pageId: number,
+    callerId: number,
+    query: string
+  ): Promise<{
+    people: Array<{ userId: number; name: string; email: string }>;
+    teams: Array<{ teamId: number; name: string }>;
+    morePeople: boolean;
+    moreTeams: boolean;
+  }> {
+    const empty = { people: [], teams: [], morePeople: false, moreTeams: false };
+    const trimmed = query.trim();
+    if ([...trimmed].length < SHARE_CANDIDATE_MIN_QUERY_LENGTH) return empty;
+    const [page] = await this.db
+      .select({ organizationId: wikiPages.organizationId, teamId: wikiPages.teamId })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.id, pageId), isNull(wikiPages.deletedAt)));
+    if (!page) return empty;
+    const organizationId = Number(page.organizationId);
+    if ((await this.getUserOrganizationId(callerId)) !== organizationId) return empty;
+
+    const needle = `%${trimmed.replace(/[\\%_]/g, (character) => `\\${character}`)}%`;
+    // On a team page only people who are in the team hold what a grant gives
+    const teamOnly = page.teamId
+      ? sql`AND EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id = ${Number(page.teamId)} AND tm.user_id = u.id)`
+      : sql``;
+    const peopleResult = await this.db.execute(sql`
+      SELECT u.id, u.name, u.email
+      FROM organization_members om
+      JOIN organizations o ON o.id = om.organization_id
+      JOIN users u ON u.id = om.user_id
+      WHERE om.organization_id = ${organizationId}
+        ${teamOnly}
+        AND o.is_active = true
+        AND u.is_active = true
+        AND u.id <> ${callerId}
+        AND (u.name ILIKE ${needle} OR u.email ILIKE ${needle})
+      ORDER BY u.name, u.id
+      LIMIT ${SHARE_CANDIDATE_LIMIT + 1}
+    `);
+    const teamResult = await this.db.execute(sql`
+      SELECT t.id, t.display_name
+      FROM teams t
+      WHERE t.organization_id = ${organizationId}
+        AND t.is_active = true
+        AND (t.display_name ILIKE ${needle} OR t.name ILIKE ${needle})
+      ORDER BY t.display_name, t.id
+      LIMIT ${SHARE_CANDIDATE_LIMIT + 1}
+    `);
+    const peopleRows = peopleResult.rows as any[];
+    const teamRows = teamResult.rows as any[];
+    return {
+      people: peopleRows.slice(0, SHARE_CANDIDATE_LIMIT).map((row) => ({
+        userId: Number(row.id),
+        name: String(row.name),
+        email: String(row.email),
+      })),
+      teams: teamRows.slice(0, SHARE_CANDIDATE_LIMIT).map((row) => ({
+        teamId: Number(row.id),
+        name: String(row.display_name),
+      })),
+      morePeople: peopleRows.length > SHARE_CANDIDATE_LIMIT,
+      moreTeams: teamRows.length > SHARE_CANDIDATE_LIMIT,
+    };
+  }
+
+  /**
+   * Sets the public access of a page to one row that names nobody at `level`, replacing every
+   * public row of the page, under a per-page lock; null removes them all. Other grants are untouched.
+   * Returns the row, or undefined when public access was removed.
+   */
+  async setPagePublicAccess(
+    pageId: number,
+    level: 'viewer' | 'commenter' | null,
+    grantedBy?: number
+  ): Promise<PagePermission | undefined> {
+    // Concurrent changes to one page's public access run one after the other (a per-page lock
+    // held until commit), so the page always ends with exactly one public row, or none, and the
+    // last change wins. Everything inside uses the transaction's own connection.
+    return this.db.transaction(async (tx: any) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${'page-public-access:' + pageId}, 0))`
+      );
+      const result = await tx.execute(sql`
+        WITH removed AS (
+          DELETE FROM page_permissions WHERE page_id = ${pageId} AND entity_type = 'public'
+        )
+        INSERT INTO page_permissions (page_id, entity_type, entity_id, permission, granted_by)
+        SELECT ${pageId}, 'public', NULL, ${level}::text, ${grantedBy ?? null}::integer
+        WHERE ${level}::text IS NOT NULL
+        RETURNING id, page_id AS "pageId", entity_type AS "entityType", entity_id AS "entityId",
+                  permission, granted_by AS "grantedBy", created_at AS "createdAt",
+                  updated_at AS "updatedAt"
+      `);
+      return (result.rows as PagePermission[])[0];
+    });
+  }
+
+  /**
+   * Whether the team's "members can edit team pages" setting is on. An unknown team is off. Read
+   * on the pool; callers that already hold a transaction must not call it.
+   */
+  private async teamMembersCanEdit(teamId: number): Promise<boolean> {
+    const [team] = await this.db
+      .select({ membersCanEdit: teams.membersCanEdit })
+      .from(teams)
+      .where(eq(teams.id, teamId))
+      .limit(1);
+    return team?.membersCanEdit === true;
   }
 
   /** Whether the user is a current owner or admin of the team (see checkPagePermission). */
@@ -3748,10 +5590,14 @@ export class DBStorage {
       return null;
     }
     const userTeamIds = await this.getUserTeamIds(userId);
+    // What the team's "members can edit team pages" setting gives a current member (editor), on
+    // top of whatever the member's grants give: the stronger of the two is returned
+    let fromTeamSetting: PermissionLevel | null = null;
     if (page?.teamId) {
       const teamId = Number(page.teamId);
       if (!userTeamIds.includes(teamId)) return null;
       if (await this.isTeamManager(userId, teamId)) return 'owner';
+      if (await this.teamMembersCanEdit(teamId)) fromTeamSetting = 'editor';
     }
 
     // The user's own grants, plus grants to a team they currently belong to, as in
@@ -3770,7 +5616,7 @@ export class DBStorage {
       .where(and(eq(pagePermissions.pageId, pageId), or(...grantees)));
 
     if (permissions.length === 0) {
-      return null;
+      return fromTeamSetting;
     }
 
     // Return highest permission level
@@ -3781,11 +5627,14 @@ export class DBStorage {
       owner: 4,
     };
 
-    const highest = permissions.reduce((max: PermissionLevel, p: PagePermission) => {
-      const level = permissionLevels[p.permission as PermissionLevel];
-      const maxLevel = permissionLevels[max as PermissionLevel];
-      return level > maxLevel ? (p.permission as PermissionLevel) : max;
-    }, 'viewer' as PermissionLevel);
+    const highest = permissions.reduce(
+      (max: PermissionLevel, p: PagePermission) => {
+        const level = permissionLevels[p.permission as PermissionLevel];
+        const maxLevel = permissionLevels[max as PermissionLevel];
+        return level > maxLevel ? (p.permission as PermissionLevel) : max;
+      },
+      fromTeamSetting ?? ('viewer' as PermissionLevel)
+    );
 
     return highest;
   }
@@ -3882,6 +5731,15 @@ export class DBStorage {
     return result.length > 0;
   }
 
+  /** Deletes the link with this token when it belongs to this page; false when none did. */
+  async deletePublicLinkForPage(pageId: number, token: string): Promise<boolean> {
+    const result = await this.db
+      .delete(publicLinks)
+      .where(and(eq(publicLinks.token, token), eq(publicLinks.pageId, pageId)))
+      .returning();
+    return result.length > 0;
+  }
+
   /**
    * Delete public link by token
    */
@@ -3903,16 +5761,20 @@ export class DBStorage {
     valid: boolean;
     link?: PublicLink;
     error?: string;
+    /** No link has this token (never made, or revoked): answered as not found, not as refused. */
+    notFound?: boolean;
+    /** The link exists but its expiry has passed. */
+    expired?: boolean;
   }> {
     const link = await this.getPublicLink(token);
 
     if (!link) {
-      return { valid: false, error: 'Link not found' };
+      return { valid: false, error: 'Link not found', notFound: true };
     }
 
     // Check expiration
     if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
-      return { valid: false, error: 'Link expired' };
+      return { valid: false, error: 'Link expired', expired: true };
     }
 
     // Check password if required
@@ -4476,7 +6338,6 @@ export class DBStorage {
     title: string;
     folder: string;
     tags: string[];
-    author: string;
     teamId: number | null;
     userId: number;
   }): Promise<
@@ -4485,6 +6346,7 @@ export class DBStorage {
     | { status: 'trashed' }
     | { status: 'conflict' }
   > {
+    await this.assertPageCreatorActive({ userId: note.userId });
     const organizationId = await this.organizationForNewPage(note.teamId, note.userId);
     try {
       return await this.db.transaction(async (tx: any) => {
@@ -4515,6 +6377,8 @@ export class DBStorage {
           return { status: 'found' as const, page: existing as WikiPage };
         }
 
+        // A new note records the account that opened it, as any created page does (WP0b).
+        const recorded = await this.recordedPageCreator(tx, { userId: note.userId });
         const [page] = await tx
           .insert(wikiPages)
           .values({
@@ -4534,9 +6398,9 @@ export class DBStorage {
             ],
             folder: note.folder,
             tags: note.tags,
-            author: note.author,
             teamId: note.teamId,
             organizationId,
+            ...recorded,
           })
           .returning();
         const grants: InsertPagePermission[] = [
@@ -4629,7 +6493,6 @@ export class DBStorage {
   async insertImportedPages(input: {
     teamId: number | null;
     userId: number;
-    author: string;
     folder: string;
     pages: Array<{
       id: number;
@@ -4645,8 +6508,10 @@ export class DBStorage {
     }>;
   }): Promise<Array<{ id: number; slug: string }>> {
     if (input.pages.length === 0) return [];
+    await this.assertPageCreatorActive({ userId: input.userId });
     const organizationId = await this.organizationForNewPage(input.teamId, input.userId);
     return this.db.transaction(async (tx: any) => {
+      const recorded = await this.recordedPageCreator(tx, { userId: input.userId });
       const created: Array<{ id: number; slug: string }> = [];
       for (const page of input.pages) {
         let row: { id: number; slug: string } | undefined;
@@ -4662,9 +6527,9 @@ export class DBStorage {
               blocks: [],
               folder: input.folder,
               tags: page.tags,
-              author: input.author,
               teamId: input.teamId,
               organizationId,
+              ...recorded,
               parentId: page.parentId,
               icon: page.icon,
               metadata: page.cover ? { cover: page.cover } : {},

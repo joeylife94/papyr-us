@@ -46,6 +46,10 @@ const DOWN = read('0022_add_organizations.down.sql');
 const AI_SETTING = read('0024_add_organization_ai_setting.sql');
 // and 0025 (#124 X1c P5a) adds organization_members.ai_allowed.
 const AI_ACCESS = read('0025_add_organization_member_ai_access.sql');
+// and 0027 (WP0b) adds wiki_pages.created_by_user_id.
+const PAGE_CREATOR = read('0027_add_page_creator.sql');
+// and 0031 (WP7) adds teams.members_can_edit.
+const TEAM_MEMBERS_CAN_EDIT = read('0031_add_team_members_can_edit.sql');
 
 let admin: Pool;
 let scoped: Pool;
@@ -254,6 +258,8 @@ describe('0022 organizations migration (real Postgres)', () => {
     ).toBe(2);
     await scoped.query(AI_SETTING);
     await scoped.query(AI_ACCESS);
+    await scoped.query(PAGE_CREATOR);
+    await scoped.query(TEAM_MEMBERS_CAN_EDIT);
   });
 });
 
@@ -418,10 +424,9 @@ describe('organization boundary in DBStorage (real Postgres)', () => {
           content: '',
           folder: 'orgs-new',
           tags: [],
-          author: 'x@example.com',
           teamId,
         },
-        creator
+        creator ? { userId: creator } : { automation: true }
       );
     expect((await created(null, CY)).organizationId).toBe(acme);
     expect((await created(acmeTeam, CY)).organizationId).toBe(acme);
@@ -436,7 +441,11 @@ describe('organization boundary in DBStorage (real Postgres)', () => {
 
   it("only lets grants name users and teams of the page's organization", async () => {
     const id = page['default-team'];
-    expect(await storage.isGranteeInPageOrganization(id, 'user', BEN)).toBe(true);
+    // A team-less page of the same organization takes any member of it; a team page takes members
+    // of its team (proven in page-sharing.test.ts)
+    const open = page['default-open'];
+    expect(await storage.isGranteeInPageOrganization(open, 'user', BEN)).toBe(true);
+    expect(await storage.isGranteeInPageOrganization(open, 'user', CY)).toBe(false);
     expect(await storage.isGranteeInPageOrganization(id, 'user', CY)).toBe(false);
     expect(await storage.isGranteeInPageOrganization(id, 'team', OLD_TEAM)).toBe(true);
     expect(await storage.isGranteeInPageOrganization(id, 'team', acmeTeam)).toBe(false);

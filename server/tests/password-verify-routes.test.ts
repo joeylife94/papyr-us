@@ -1,10 +1,16 @@
 /**
  * Password verification routes (POST /api/teams/verify, POST /api/directory/verify).
  *
- * In both ENFORCE_AUTH_WRITES modes, with real tokens and a mocked storage:
- * - both need a session; without a valid access token they answer 401 and check nothing;
- * - each route allows 10 checks a minute per account, then answers 429. The allowance belongs to
- *   the account of the verified token, not to one token or to the client address.
+ * Rules under test, in both ENFORCE_AUTH_WRITES modes, with real tokens and a mocked storage:
+ * - both need a session: a request without one, with an invalid token, or from a deactivated
+ *   account answers 401 and nothing is verified; an account that cannot be read answers 500;
+ * - a team is looked up in the caller's organization only: storage is asked with that organization,
+ *   an account without an organization gets `{ isValid: false }` without any lookup, and a team of
+ *   another organization answers exactly as a team that does not exist;
+ * - each route has its own per-account allowance (10 a minute), after which it answers 429; another
+ *   account is unaffected, and requests without a session are not counted.
+ *
+ * The directory table carries no organization, so that lookup stays by name (stated in the route).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
@@ -19,10 +25,14 @@ const mockConfig = vi.hoisted(() => ({
   jwtSecret: 'password-verify-secret',
   adminEmails: [] as string[],
   enforceAuthForWrites: false,
-  rateLimitEnabled: true,
+  rateLimitEnabled: false,
   rateLimitWindowMs: 60_000,
   rateLimitMax: 1000,
   adminIpWhitelist: [] as string[],
+  port: 5001,
+  host: '0.0.0.0',
+  isProduction: false,
+  isReplit: false,
 }));
 vi.mock('../config', () => ({ config: mockConfig }));
 vi.mock('../features', () => ({
@@ -38,100 +48,215 @@ vi.mock('../storage', async (importOriginal) => {
 import { storage } from '../storage.js';
 const s: any = storage;
 
-const ROUTES = [
-  {
-    path: '/api/teams/verify',
-    body: { teamName: 'core', password: 'right' },
-    method: 'verifyTeamPassword',
-    answer: (ok: boolean) => ({ isValid: ok }),
-  },
-  {
-    path: '/api/directory/verify',
-    body: { directoryName: 'docs', password: 'right' },
-    method: 'verifyDirectoryPassword',
-    answer: (ok: boolean) => ({ success: ok }),
-  },
-];
+const bearer = (id: number) => ({
+  Authorization: `Bearer ${jwt.sign({ id, email: `user-${id}@example.com` }, SECRET)}`,
+});
 
-const sign = (claims: object, secret = SECRET) => jwt.sign(claims, secret);
-const accessToken = (id: number, extra: object = {}) =>
-  sign({ id, email: `user-${id}@example.com`, ...extra });
+// The team that exists, and the organization it is in
+const TEAM = { name: 'locked-team', organizationId: 1 };
+const CALLER_ORGANIZATION = 1;
 
 let app: Express;
 let server: http.Server;
 let nextAccount = 100;
-
-const post = (path: string, body: object, token?: string) => {
-  const req = request(app).post(path);
-  return (token ? req.set('Authorization', `Bearer ${token}`) : req).send(body);
-};
 
 beforeAll(async () => {
   app = express();
   app.use(express.json());
   ({ httpServer: server } = await registerRoutes(app, storage));
 });
-afterAll(async () => {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+afterAll((done) => {
+  server.close(done);
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
-  const check = async (_name: string, password: string) => password === 'right';
-  s.verifyTeamPassword.mockImplementation(check);
-  s.verifyDirectoryPassword.mockImplementation(check);
+  mockConfig.rateLimitEnabled = false;
+  s.getUserAccount.mockImplementation(async (id: number) => ({
+    id,
+    email: `user-${id}@example.com`,
+    isActive: true,
+  }));
+  s.getUserOrganizationId.mockResolvedValue(CALLER_ORGANIZATION);
+  // Like the real lookup: the team is found in the named organization only
+  s.verifyTeamPassword.mockImplementation(
+    async (name: string, password: string, organizationId: number) =>
+      name === TEAM.name && organizationId === TEAM.organizationId && password === 'right'
+  );
+  s.verifyDirectoryPassword.mockImplementation(
+    async (name: string, password: string) => name === 'docs' && password === 'right'
+  );
 });
 
-describe.each([false, true])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
+describe.each([true, false])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
   beforeEach(() => {
     mockConfig.enforceAuthForWrites = enforce;
   });
 
-  describe.each(ROUTES)('POST $path', ({ path, body, method, answer }) => {
-    it.each([
-      ['no token', undefined],
-      ['a token with another signature', sign({ id: 5 }, 'another-secret')],
-      ['a refresh token', sign({ id: 5, type: 'refresh' })],
-      ['a token that names no account', sign({ email: 'nobody@example.com' })],
-    ])('answers 401 for %s and checks nothing', async (_label, token) => {
-      const res = await post(path, body, token);
+  describe.each([
+    ['/api/teams/verify', { teamName: TEAM.name, password: 'right' }, 'verifyTeamPassword'],
+    [
+      '/api/directory/verify',
+      { directoryName: 'docs', password: 'right' },
+      'verifyDirectoryPassword',
+    ],
+  ])('POST %s needs a session', (path, body, method) => {
+    it('answers 401 without a session and verifies nothing', async () => {
+      const res = await request(app).post(path).send(body);
       expect(res.status).toBe(401);
       expect(s[method]).not.toHaveBeenCalled();
     });
 
-    it('keeps its answer for a signed-in account', async () => {
-      const token = accessToken(nextAccount++);
-      const right = await post(path, body, token);
-      const wrong = await post(path, { ...body, password: 'wrong' }, token);
-      expect([right.status, right.body]).toEqual([200, answer(true)]);
-      expect([wrong.status, wrong.body]).toEqual([200, answer(false)]);
+    it('answers 401 for a token that does not verify', async () => {
+      const unverified = jwt.sign({ id: 5 }, 'another-secret');
+      const res = await request(app)
+        .post(path)
+        .set({ Authorization: `Bearer ${unverified}` })
+        .send(body);
+      expect(res.status).toBe(401);
+      expect(s[method]).not.toHaveBeenCalled();
     });
 
-    it('answers 429 after 10 checks by one account, across its tokens', async () => {
+    it.each([
+      ['a refresh token', { id: 5, type: 'refresh' }],
+      ['a token that names no account', { email: 'nobody@example.com' }],
+    ])('answers 401 for %s', async (_label, claims) => {
+      const res = await request(app)
+        .post(path)
+        .set({ Authorization: `Bearer ${jwt.sign(claims, SECRET)}` })
+        .send(body);
+      expect(res.status).toBe(401);
+      expect(s[method]).not.toHaveBeenCalled();
+    });
+
+    it('answers 401 for a deactivated account and verifies nothing', async () => {
+      s.getUserAccount.mockResolvedValue({ id: 5, email: 'x@example.com', isActive: false });
+      const res = await request(app).post(path).set(bearer(5)).send(body);
+      expect(res.status).toBe(401);
+      expect(s[method]).not.toHaveBeenCalled();
+    });
+
+    it('answers 500 when the account cannot be read, and verifies nothing', async () => {
+      s.getUserAccount.mockRejectedValue(new Error('database unavailable'));
+      const res = await request(app).post(path).set(bearer(5)).send(body);
+      expect(res.status).toBe(500);
+      expect(s[method]).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /api/teams/verify', () => {
+    const verify = (account: number, body: unknown) =>
+      request(app)
+        .post('/api/teams/verify')
+        .set(bearer(account))
+        .send(body as object);
+
+    it('answers { isValid: true } for the right password of a team in the caller organization', async () => {
+      const res = await verify(7, { teamName: TEAM.name, password: 'right' });
+      expect([res.status, res.body]).toEqual([200, { isValid: true }]);
+      expect(s.verifyTeamPassword).toHaveBeenCalledWith(TEAM.name, 'right', CALLER_ORGANIZATION);
+    });
+
+    it('answers { isValid: false } for a wrong password', async () => {
+      const res = await verify(7, { teamName: TEAM.name, password: 'wrong' });
+      expect([res.status, res.body]).toEqual([200, { isValid: false }]);
+    });
+
+    it('looks the team up in the caller organization only', async () => {
+      s.getUserOrganizationId.mockResolvedValue(2);
+      const otherOrganization = await verify(7, { teamName: TEAM.name, password: 'right' });
+      const missing = await verify(7, { teamName: 'no-such-team', password: 'right' });
+      expect(s.verifyTeamPassword).toHaveBeenNthCalledWith(1, TEAM.name, 'right', 2);
+      expect([otherOrganization.status, otherOrganization.body]).toEqual([200, { isValid: false }]);
+      expect([otherOrganization.status, otherOrganization.body]).toEqual([
+        missing.status,
+        missing.body,
+      ]);
+    });
+
+    it('answers { isValid: false } for an account without an organization, without a lookup', async () => {
+      s.getUserOrganizationId.mockResolvedValue(null);
+      const res = await verify(7, { teamName: TEAM.name, password: 'right' });
+      expect([res.status, res.body]).toEqual([200, { isValid: false }]);
+      expect(s.verifyTeamPassword).not.toHaveBeenCalled();
+    });
+
+    it('answers { isValid: false } for a name or password that is not text', async () => {
+      for (const body of [
+        { teamName: { $ne: '' }, password: 'right' },
+        { teamName: TEAM.name, password: { $ne: '' } },
+        { teamName: TEAM.name },
+        {},
+      ]) {
+        const res = await verify(7, body);
+        expect([res.status, res.body], JSON.stringify(body)).toEqual([200, { isValid: false }]);
+      }
+      expect(s.verifyTeamPassword).not.toHaveBeenCalled();
+    });
+
+    it('answers 500 when the lookup fails', async () => {
+      s.verifyTeamPassword.mockRejectedValue(new Error('database unavailable'));
+      const res = await verify(7, { teamName: TEAM.name, password: 'right' });
+      expect(res.status).toBe(500);
+    });
+
+    it('allows 10 verifications a minute per account, then answers 429; another account is unaffected', async () => {
+      mockConfig.rateLimitEnabled = true;
       const account = nextAccount++;
+      const other = nextAccount++;
       for (let i = 0; i < 10; i++) {
-        const token = accessToken(account, { email: `address-${i}@example.com` });
-        expect((await post(path, body, token)).status).toBe(200);
+        expect((await verify(account, { teamName: TEAM.name, password: 'wrong' })).status).toBe(
+          200
+        );
       }
-      expect((await post(path, body, accessToken(account))).status).toBe(429);
-      expect(s[method]).toHaveBeenCalledTimes(10);
+      const refused = await verify(account, { teamName: TEAM.name, password: 'right' });
+      expect(refused.status).toBe(429);
+      expect(refused.body).not.toHaveProperty('isValid');
+      expect((await verify(other, { teamName: TEAM.name, password: 'right' })).status).toBe(200);
     });
 
-    it('counts each account and each route separately', async () => {
-      const account = nextAccount++;
-      for (let i = 0; i < 11; i++) await post(path, body, accessToken(account));
-      expect((await post(path, body, accessToken(nextAccount++))).status).toBe(200);
-      const other = ROUTES.find((route) => route.path !== path)!;
-      expect((await post(other.path, other.body, accessToken(account))).status).toBe(200);
+    it('answers 401 to any number of requests without a session (they are never throttled)', async () => {
+      mockConfig.rateLimitEnabled = true;
+      for (let i = 0; i < 15; i++) {
+        expect(
+          (await request(app).post('/api/teams/verify').send({ teamName: TEAM.name })).status
+        ).toBe(401);
+      }
+    });
+  });
+
+  describe('POST /api/directory/verify', () => {
+    const verify = (account: number, body: unknown) =>
+      request(app)
+        .post('/api/directory/verify')
+        .set(bearer(account))
+        .send(body as object);
+
+    it('answers { success } for a signed-in caller', async () => {
+      const right = await verify(7, { directoryName: 'docs', password: 'right' });
+      const wrong = await verify(7, { directoryName: 'docs', password: 'wrong' });
+      expect([right.status, right.body]).toEqual([200, { success: true }]);
+      expect([wrong.status, wrong.body]).toEqual([200, { success: false }]);
     });
 
-    it('does not count a refused token against the account it names', async () => {
+    it('allows 10 verifications a minute per account, then answers 429; the team route has its own allowance', async () => {
+      mockConfig.rateLimitEnabled = true;
       const account = nextAccount++;
-      for (let i = 0; i < 11; i++) {
-        const res = await post(path, body, sign({ id: account }, 'another-secret'));
-        expect(res.status).toBe(401);
+      const other = nextAccount++;
+      for (let i = 0; i < 10; i++) {
+        expect((await verify(account, { directoryName: 'docs', password: 'wrong' })).status).toBe(
+          200
+        );
       }
-      expect((await post(path, body, accessToken(account))).status).toBe(200);
+      expect((await verify(account, { directoryName: 'docs', password: 'right' })).status).toBe(
+        429
+      );
+      expect((await verify(other, { directoryName: 'docs', password: 'right' })).status).toBe(200);
+      const teamRoute = await request(app)
+        .post('/api/teams/verify')
+        .set(bearer(account))
+        .send({ teamName: TEAM.name, password: 'right' });
+      expect(teamRoute.status).toBe(200);
     });
   });
 });

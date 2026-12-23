@@ -4,11 +4,11 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '0.97'
+version: '1.05'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0, X1a, X1b and X1c done; X1d next, alongside the collaboration packages of §10'
 priority: 'P1'
-last_updated: '2026-11-20'
+last_updated: '2026-11-21'
 repository: 'joeylife94/papyr-us'
 accepted_product_main_sha: '3b91e18f477e8187c4aa8c21708b6f8cf7b2f2d4'
 accepted_proof_main_sha: '1cb04799a8a1924f7697d12d64f0999dcd591fcc'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v0.97**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.05**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -445,3 +445,325 @@ On the integration head, Linux container, local PostgreSQL 16 (no Docker availab
 - Notifications whose roster row sat in another organization than the account are held, not shown (the one intended narrowing; the prepare step prints the count).
 - The automation screen has no input for notification recipients yet, so a notification action created there notifies nobody, as before.
 - A moved notification keeps related ids as they were, even when the related page belongs to another organization; reading that page is decided by the page's own access check.
+
+## 12. Team Membership Is Managed From a Screen (2026-11-20)
+
+### Changed
+
+§10, item 4. Until now a team could only be filled through the API. Owner decision (2026-11-19): any member of an organization may create a team.
+
+| Area          | What exists now                                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Screen        | `/teams/<team>/team-members`: members see the list; owners and admins search accounts of their organization, add them, change roles and remove; anyone may leave                                                            |
+| Rules         | decided under a per-team lock on values read after the lock: only an owner grants or changes owner and changes or removes an admin; nobody raises their own role; the last active owner cannot be lowered, removed or leave |
+| Membership    | `team_members` rows only. The two places that also read the directory (`members`) as membership are gone                                                                                                                    |
+| Migration     | `0028`, with `0022`–`0026` in `db:orgs:prepare`: exactly the access directory rows gave becomes plain memberships, once, recorded in `team_roster_conversions`; reversible while no converted row was promoted              |
+| Team creation | any organization member, with a session, rate limited per account; the URL name is made by the server and always usable as a name; a deactivated account is refused; answers carry no password hash                         |
+| Search        | two characters minimum, ten results, name and email only, owners and admins only, rate limited per account                                                                                                                  |
+| Organization  | removing a member takes that member's team locks after the organization lock and reports teams left without an active owner; an admission and a removal of the same account serialize                                       |
+
+Rules and operator notes are in [`docs/organizations-guide.md`](docs/organizations-guide.md#팀-멤버).
+
+Process: one developer package against a brief; two independent reviews. The second compared, per account and team, what the old and the new code answer on an upgraded database in seventeen shapes of directory and membership rows: no account gains access and no page access is lost. Its findings (the run-once mark could be created by a schema push; generated names that the server itself could not read; smaller ones) were fixed and re-run before integration on top of §11.
+
+### Actually Executed
+
+On the integration head (this package on §11's branch), Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS**;
+- `npx vitest run --maxWorkers=2` with `CI=true` — 73 files, 1947 tests **PASS**; unit — 54 files, 878 tests **PASS**;
+- Layer 4, whole suite, run directly with `DATABASE_URL` — 32 files, 377 tests **PASS**;
+- browser: `team-membership-ui`, `team-roster-access`, `notification-bell`, `security-notifications-scope`, `security-team-members-rows`, `gj01-auth-team-entry`, `organization-page`, `security-organization-members` — 26 tests **PASS**;
+- `0028` by execution (developer and reviewer, separately): upgrade order, push-first order with both operator remedies, fresh-install order, down in each state; the prepare step on a real database printed the `0026` and `0028` lines and was quiet on the second run;
+- reviewer mutations (either directory fallback restored, conversion across organizations, the run-once mark dropped, promoted rows deleted by the down file, team locks skipped, search opened to members or unsliced, deactivated account admitted, owner report ignoring deactivation, admission notice dropped) each failed at least one test.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat were not run here: CI on the pull request is the reference;
+- `tests/api-integration.spec.ts` (8 tests) and one test of `tests/team-collaboration.spec.ts` fail on the parent branch as well (an outdated password and an expected 404 that is a 403); they are outside the journey list and not caused by this package;
+- the admission notice against a live realtime session.
+
+### Known limits
+
+- `.github/workflows/deploy.yml` starts the new application before it migrates (and does not migrate on staging). Until `db:orgs:prepare` has run, accounts whose team access came from a directory row have none. Firebat migrates first. Changing the workflow order is an owner decision; running prepare first is safe for `0028` (the previous application answers identically on a converted database).
+- When `db:push` ran before `db:orgs:prepare`, the conversion is left to an operator (convert or decline); until then those accounts have no team access. The prepare step says so on every run.
+- A team left without an active owner has no screen to appoint one yet.
+- Any organization member can create a team, becomes its owner, and can then search the organization's accounts by name or email (owner decision; rate limited).
+- The team list and team detail answers still carry the team password hash when a team has one (the sidebar reads it to decide whether to ask); replacing it with a flag needs a client change and is a separate item.
+- The directory can still be written for any email, and a directory row elsewhere still makes an account ineligible as an organization's first owner (`roster_rows`).
+
+## 13. Pages Record the Account That Created Them (2026-11-21)
+
+### Changed
+
+Owner decision (2026-11-19): identity is the account. This is the second identity step under §10 item 6 (mentions and comment notifications need to know who made a page); §11 was the first.
+
+| Area        | What exists now                                                                                                                                                                                                        |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Storage     | `wiki_pages.created_by_user_id`, set by the server from the session on every creating path (new page, duplicate, Markdown import, daily note, vault import); workflow-made pages have none and the author `Automation` |
+| Creation    | a session is required whatever `ENFORCE_AUTH_WRITES` says; an inactive account gets one 403; the account row is read with a share lock inside the creating transaction                                                 |
+| Author text | the account's name; a body's `author` or `createdByUserId` is ignored                                                                                                                                                  |
+| Ownership   | grants and team roles only. The older rule "author text equal to my email makes me owner" applies only to pages without a recorded creator                                                                             |
+| First owner | `authored_pages` is decided by the recorded creator; by the author text only for pages without one                                                                                                                     |
+| Migration   | `0027`: the column, and once per database a creator for pages whose single creation-time self-grant and author text agree; marked with a column comment so it never runs again                                         |
+
+Rules and operator notes are in [`docs/organizations-guide.md`](docs/organizations-guide.md#페이지는-만든-계정을-기록합니다).
+
+Process: one developer package against a brief, three review rounds. The reviews found and the package fixed: a display name could name a stranger as owner through the author-text rule (now limited to pages without a creator), the backfill could name an account that did not create the page (now the author text must agree), a transaction that waited for a second pool connection and hung the process under ten concurrent creates (now resolved before the transaction; proven with thirty), and a backfill that a rename could steer on a later deploy (now runs once).
+
+### Actually Executed
+
+On the integration head (this package on §12's branch), Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS** (developer, on the package head);
+- `CI=true npx vitest run --maxWorkers=2` — 74 files, 1978 tests **PASS**; unit — 54 files, 878 tests **PASS**;
+- Layer 4, whole suite, run directly with `DATABASE_URL` — 34 files, 433 tests **PASS**;
+- browser: `security-page-creator`, `security-page-write-access`, `security-page-reads-scope`, `security-page-duplicate`, `vault-roundtrip`, `security-daily-notes`, `gj02-document-lifecycle`, `gj03-authorization-boundary`, `team-membership-ui`, `notification-bell`, `security-organization-admin` — 37 tests **PASS**; `daily-note` failed in the full run and passed and failed once each alone (§10's known container-browser failure; CI is the reference);
+- the prepare step by execution on copies of real databases with `0026`, `0027` and `0028` together, in deploy order: each printed its line once and nothing on the next run; push after it changed nothing of theirs;
+- reviewer mutations (author-rule guards, backfill predicate, backfill disabled, body author let through, session check skipped, workflow creator, inactive creator, footprint by email) each failed at least one test.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat were not run here: CI on the pull request is the reference;
+- the backfill against production-shaped data.
+
+### Known limits
+
+- A creator of an older page made through the daily-note, duplicate, import or vault paths, whose owner grant was lowered or removed after the backfill, now holds only what the grant says (before, the email in the author text kept them owner). Accepted: grants decide.
+- Older editor-made pages without a recorded creator keep the author-text rule; a display name that equals another account's email can still name that account owner of such a page. Retiring the rule needs those pages' ownership turned into grants first: an owner decision.
+- `node scripts/apply-organizations-schema.mjs --down` refuses once a creator was recorded that `0027` would not compute again (any page made after the upgrade, a renamed creator): in practice the down path is usable only right after the upgrade.
+
+## 14. Comments Reach People (2026-11-21)
+
+### Changed
+
+§10, item 6, built on §11 (notifications to accounts) and §13 (page creator).
+
+| Area          | What exists now                                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Mentions      | `[[user:<id>]]` in a comment, picked from the page's readers in the same organization; tokens naming anyone else are stored as `@unknown`; a comment by someone outside the organization keeps no mention                                        |
+| Notifications | `comment` to the page's creator, `reply` to the thread's authors, `mention` to the mentioned (once per comment and person); never to the actor; only to active members of the page's organization who can read the page, re-checked when written |
+| Reading       | names of mentioned people only for active members of the page's organization                                                                                                                                                                     |
+| Writes        | comment and notifications in one transaction (notifications in a savepoint, so the comment survives); comment create and edit rate-limited per account; a reply's parent must be on the same page                                                |
+| Client        | mention picker in the comment box; a notification opens the page at the comment                                                                                                                                                                  |
+
+Rules are in [`docs/organizations-guide.md`](docs/organizations-guide.md#댓글-멘션과-알림).
+
+Process: one developer package against a brief, three review rounds. The reviews found and the package fixed: an account outside the organization could learn the organization's members and their names through mentions on a publicly shared page, and notify them; unbounded per-mention permission queries; a lost mention on edit; notifications written for people who had just left; comment text in logs; repeated notifications on re-added mentions. The page-read rule used for recipients was compared with `checkPagePermission` on 3640 random page and account combinations with no difference.
+
+### Actually Executed
+
+On the package head, Linux container, local PostgreSQL 16, the container's Chromium (developer and reviewer, separately):
+
+- `node scripts/verify-contributor.mjs` — **PASS**;
+- server suite — 76 files, 2025 tests **PASS**; unit — 58 files, 918 tests **PASS**; Layer 4 — 35 files, 458 tests **PASS** (the package file 27 after the last fixes);
+- browser: `comment-mentions` (3 tests), `notification-bell`, `security-notifications-scope` — **PASS** twice in a row;
+- reviewer mutations on the reader rule, the outsider rule, write-time eligibility, edit notifications, logging and the workflow path (16 on the final code) — all but one caught; the last one was closed with a test.
+
+### Not Verified
+
+- realtime delivery in a browser (the socket path is the one §11 tested); the server with `FEATURE_NOTIFICATIONS` off;
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- A page grant revoked in the same instant as a comment is written can still let that person receive its notification.
+- More than 20 distinct mentions in one comment become `@unknown`.
+- Notifications are not rewritten when a comment is edited.
+
+## 15. Issue #124 X1d — Invitations and Sign-up Policy (2026-11-21)
+
+### Changed
+
+The first way to bring a person into an organization other than `default`, and the switch that decides who may create an account. Owner decision (2026-11-21): new deployments sign up by invitation only; existing deployments keep open sign-up.
+
+| Area        | What exists now                                                                                                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sign-up     | `SIGNUP_MODE` = `open` (unset; as before, with a startup warning) \| `invite_only` (invitation, or an `ADMIN_EMAILS` address while no account has it) \| `closed`; the same rules for email and Google/GitHub                      |
+| Invitations | owners invite member or admin, admins invite member; a single-use token of 32 random bytes, only its SHA-256 stored, shown once; expiry 1–30 days; 200 pending per organization; revoked when the inviter can no longer grant them |
+| Accepting   | an account without an organization joins with the invited role and no AI access; an account of another organization is refused and not moved; an existing account never joins inside the OAuth callback (it clicks on `/join`)     |
+| Requests    | the token travels only in request bodies and the URL fragment; token-carrying POSTs accept same-origin JSON only; one answer for every unusable token; per-account and per-address limits; `TRUST_PROXY` for proxies               |
+| Addresses   | taken ignoring case on every registration path, serialized per address; OAuth signs in to an existing account only on an exact match; GitHub signs in with a verified address only                                                 |
+| Migration   | `0029`: the invitations table; its down refuses while an invitation is pending                                                                                                                                                     |
+
+Rules and operator notes are in [`docs/organizations-guide.md`](docs/organizations-guide.md#가입과-초대-x1d).
+
+Process: one developer package against the X1d contract, three review rounds. The reviews found and the package fixed: another site could plant the invitation in a visitor's browser and have an existing account join its organization during social sign-in; a case variant of an `ADMIN_EMAILS` address opened a way past `invite_only`; the deployment templates would have switched existing deployments to invitation-only on pull; concurrent case variants could create several accounts; GitHub would have changed which account some users sign into; invitations of a demoted inviter revived on re-promotion; per-address limits could lock everyone out behind a proxy.
+
+### Actually Executed
+
+On the integration head (this package merged onto §14's branch), Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `CI=true npx vitest run --maxWorkers=2` — 81 files, 2219 tests **PASS**; unit — 59 files, 929 tests **PASS**; Layer 4 — 36 files, 502 tests **PASS**;
+- `node scripts/verify-contributor.mjs` — **PASS** (developer, on the package head);
+- browser: `organization-invitations` (10), `signup-mode-server` (5, which starts its own `invite_only` and `closed` servers), `gj01-auth-team-entry`, `security-organizations`, `organization-page`, `auth-deactivated-account`, `admin-access`, `security-organization-members`, `team-membership-ui`, `comment-mentions`, `security-page-creator`, `notification-bell` — 51 tests **PASS**;
+- the prepare step with `0026`–`0029` together on a real database, in deploy order;
+- reviewer probes in a real browser (six cross-site ways to plant the invitation, all refused) and on Postgres (concurrent accepts, demote and remove against accept: no inconsistent round); reviewer mutations (twenty-seven across the rounds) each caught by at least one test.
+
+### Not Verified
+
+- a real Google or GitHub round trip, and real SMTP delivery (both covered with stand-ins);
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- The `ADMIN_EMAILS` exception stays open until the real administrator registers.
+- Reactivating a deactivated inviter revives their pending invitations (deactivation has no API yet, X5).
+- The OAuth flow has no `state` check (pre-existing); a separate item.
+- Per-address limits share one bucket behind a proxy until `TRUST_PROXY` is set.
+
+## 16. Sharing a Page From the Screen (2026-11-21)
+
+### Changed
+
+§10, item 5 (the sharing screen; the per-team "members can edit" setting decided on 2026-11-19 is a separate later package). Owner decision (2026-11-21): a public grant may carry viewer or commenter only.
+
+| Area          | What exists now                                                                                                                                                                                                |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Owners        | a dialog to grant, change and remove access for people and teams of the page's organization, to set public access (off, view, comment) and to manage share links (password, expiry)                            |
+| Others        | a read-only list of who has access, by name; a badge with their own level; nothing for readers outside the organization                                                                                        |
+| Public grants | at most commenter; stored editor/owner public grants honoured as viewer by every reader; several public rows read as the strongest one; setting public access replaces them with one row under a per-page lock |
+| Grants        | validated; only active members and teams of the page's organization; on a team page, person grants only to team members                                                                                        |
+| Share links   | owner-only; deleted only through their own page; no password hash in answers; unknown 404, expired `link_expired`                                                                                              |
+| Page ids      | one strict parser (digits only) for every page gate and the handler behind it                                                                                                                                  |
+| Realtime      | lowering or removing a grant re-checks the affected accounts' connections; lowering or removing public access re-checks every connection on the page                                                           |
+| Migration     | `0030` changes nothing and reports how many public grants above commenter exist                                                                                                                                |
+
+Rules are in [`docs/organizations-guide.md`](docs/organizations-guide.md#페이지-공유).
+
+Process: one developer package against a brief, four review rounds. The reviews found and the package fixed: a share link could be deleted by anyone holding its token (through any page id); readers disagreed on pages with several public rows (old data); editors could make a page public; person grants on team pages that gave no access were offered and listed; a check and the action behind it read the page id differently, so an odd id spelling acted on another page (introduced and caught during review; every gate/handler pair was then audited).
+
+### Actually Executed
+
+On the integration head (this package merged onto §15's branch), Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `CI=true npx vitest run --maxWorkers=2` — 82 files, 2247 tests **PASS**; unit — 60 files, 943 tests **PASS**; Layer 4 — 38 files, 529 tests **PASS**;
+- browser: `page-share-ui`, `page-tree`, `organization-invitations`, `comment-mentions`, `security-page-write-access`, `security-page-reads-scope`, `team-membership-ui`, `gj02-document-lifecycle`, `gj03-authorization-boundary`, `security-page-creator`, `notification-bell`, `security-folder-pages-access` — 47 tests **PASS**;
+- the prepare step through `0030` on a real database twice ("0030 public grants: 2 above commenter … no row was changed");
+- reviewer probes: 17 id spellings against 34 routes (nothing acted on another page), public-access races (one row every round), realtime re-check live on `/yjs` and `/collab`; reviewer mutations each caught by at least one test.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference;
+- component render tests (the repository has no DOM test setup; the dialog's decisions are pure functions with unit tests, the rendering is covered by the browser spec).
+
+### Known limits
+
+- Realtime edit rights do not count a team grant to another team on a team page (flag off by default).
+- Owners of older pages through the author text are not listed in the dialog.
+- An owner can lower or remove their own grant through the API (the dialog does not offer it).
+
+## 17. Team Members Can Edit Team Pages (2026-11-21)
+
+### Changed
+
+Owner decision O1 (2026-11-19): a per-team setting, on for teams created from now on, off for teams that already exist, so no existing team's rights widen silently.
+
+| Area        | What exists now                                                                                                                                                                                                                  |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rule        | with `teams.members_can_edit` on, a plain member of the page's team is an editor of that team's pages (REST and realtime); never owner; a stronger grant still wins; another team's setting never applies                        |
+| Default     | the database default is `false`; the application creates every new team with `true`. A database default of `true` would let a schema push that runs before the prepare step turn every existing team on; a test pins the default |
+| Migration   | `0031`: existing teams off whatever the deploy order; warns if the column's default is not false; down drops the column (members become viewers again)                                                                           |
+| Changing it | team owners and admins, from the team members screen; decided under the team lock on the role read after the lock; a request that carries the setting carries nothing else; turning it off re-checks members' realtime sessions  |
+
+Rules are in [`docs/organizations-guide.md`](docs/organizations-guide.md#팀-멤버).
+
+Process: one developer package against a brief and one independent review (no blocker). The review rebuilt an upgraded database and compared 24 page shapes × 11 callers × 7 readers before and after in five deploy orders (identical), compared the setting with an explicit editor grant on 27 routes (identical, never owner), and turned the setting off during a live realtime session (edits refused at once). Its two fixes (a test pinning the default; a mixed request refused) were made and re-run.
+
+### Actually Executed
+
+On the package head (developer and reviewer, separately), Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS**;
+- server suite — 82 files, 2272 tests **PASS**; unit — 60 files, 945 tests **PASS**; Layer 4 — 40 files, 563 tests **PASS**;
+- browser: `team-members-can-edit` and the eight specs whose setup now turns the setting off, plus twenty unchanged team-related specs — **PASS**;
+- `0031` by execution: prepare first, push first, prepare twice, down then up, fresh install.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- Teams the previous release creates between the prepare step and the new code serving start off.
+- Pre-existing, for a later security pass: storage permission checks do not look at `users.is_active` (a deactivated account with a still-valid access token keeps its page rights); an editor's autosave to a trashed page is accepted; the team update route parses its id loosely.
+
+## 18. Security Hardening 1 (2026-11-21)
+
+### Changed
+
+Closes the pre-existing limits recorded in §15 and §17. No schema change, no migration.
+
+| Area              | What exists now                                                                                                                                                                                                                     |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Social sign-in    | a Google or GitHub sign-in proceeds only when the callback returns the `state` it started with (random, in a 10-minute `HttpOnly` cookie, compared in constant time, cleared on every return); otherwise `/login?error=oauth_state` |
+| Existing accounts | an existing account is signed into through a provider only with an address the provider marks verified; otherwise `/login?error=email_unverified`                                                                                   |
+| Active accounts   | every authenticated request and every `/collab` and `/yjs` connection reads the account; an inactive or missing account is no session (401 where a session is required); a failed read is 500 there and signed-out elsewhere        |
+| Trashed pages     | page saves (PUT, autosave, version restore, realtime), comment create/edit/delete and grants answer 404 or write nothing; removing a grant or share link stays allowed; restore is `/api/trash/:id/restore` only                    |
+| Team passwords    | team answers carry `hasPassword`, never the hash; the admin team form keeps, replaces or explicitly removes the password                                                                                                            |
+| Rate limiter keys | shared limiters count an account only for a verified access token, otherwise the client address                                                                                                                                     |
+| Team ids          | a team id in a URL path is digits only, no leading zero, at most 2147483647; `/api/teams/:id` answers 404 to any other spelling, membership routes keep their 400                                                                   |
+
+Rules are in [`docs/sso-guide.md`](docs/sso-guide.md) and [`docs/api-reference.md`](docs/api-reference.md).
+
+Process: one developer package against a brief, one independent review (no blocker; mutation runs removing each rule failed its tests) and one round of review fixes (exact per-mode assertions, the trashed-page rule extended to comments and grants, wording), re-run.
+
+### Actually Executed
+
+On the package head, Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 88 files, 2508 tests **PASS**; unit — 61 files, 950 tests **PASS**; Layer 4 — 40 files, 567 tests **PASS** (before the review fixes; `page-save-pipeline` re-run after them, **PASS**);
+- browser (before the review fixes, which touched no client code): 26 + 37 tests **PASS** across 22 auth, team, page-access and collaboration specs; two specs fail identically on the unchanged base and are recorded below.
+
+### Not Verified
+
+- real Google and GitHub round trips (the tests use the real strategies and routes with the two provider requests stubbed);
+- the admin team form in a browser (unit-tested only);
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- A realtime connection already open when an account is deactivated stays open until it reconnects (there is no deactivation route yet).
+- The active-account read is not cached: a write request reads the account two or three times.
+- A realtime save of a page trashed while it is open writes nothing but is logged as saved, and the editor is not told.
+- Team ids in query strings (`/api/pages?teamId=`, `/api/page-tree`, `/api/trash`) are still parsed loosely; membership is checked against the parsed id.
+- `POST /api/teams/verify` is unauthenticated and not rate limited; the directory `password` field is still sent to the admin page.
+- Pre-existing browser spec failures, also on the base: `auth-redirect.spec.ts:57` (register response times out) and `team-collaboration.spec.ts:93` (expects 404 for a non-member on a deleted team, the membership rule answers 403). Neither is in a CI list.
+
+## 19. Security Hardening 2 (2026-11-21)
+
+### Changed
+
+Closes most known limits recorded in §18. No schema change, no migration.
+
+| Area                      | What exists now                                                                                                                                                                                                                                                            |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Password checks           | `POST /api/teams/verify` and `POST /api/directory/verify` need a session and have their own per-account limit (10/min); a team is looked up only in the caller's organization, and any team it cannot find answers `{ isValid: false }`; a missing directory answers false |
+| Directory answers         | admin directory answers carry `hasPassword`, never the hash; the admin form keeps, replaces or explicitly removes the password                                                                                                                                             |
+| Team ids in query strings | only a strict id is a team id; on `/api/pages` any other string is a team name resolved in the caller's organization only (another organization's name answers as an unknown one); `/api/page-tree`, `/api/page-links/search` and `/api/trash` answer 400                  |
+| Trashed while open        | a realtime save of a page trashed while open is refused, not reported as saved; editors lose edit rights and get one `PAGE_NOT_EDITABLE`; restoring from the trash re-reads the open documents from the database and gives edit rights back                                |
+| Session read              | the verified session of a request is read once and reused within that request; no cache across requests                                                                                                                                                                    |
+
+Process: one developer package against a brief, one independent review (no security regression; one blocker in a new browser spec; mutation runs) and one round of review fixes (the restore path, flag tests, two lead decisions extending the package: `GET /api/trash` refuses a malformed team id, team names resolve only in the caller's organization), re-run.
+
+### Actually Executed
+
+On the package head, Linux container, local PostgreSQL 16, the container's Chromium:
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 93 files, 2681 tests **PASS**; unit — 62 files, 957 tests **PASS**; Layer 4 — 41 files, 574 tests **PASS**;
+- browser: `security-team-password-prompt`, `security-admin-directories` (both new, added to `test:gj`) and `security-collab-access-revocation` (extended: trash while open), twice in a row each — **PASS**; `page-tree`, `gj02-document-lifecycle`, `security-page-reads-scope`, `security-team-param-mismatch` — **PASS**.
+
+### Not Verified
+
+- an editor's screen after `PAGE_NOT_EDITABLE` in a real editor (the specs use raw sockets; the client logs the error as it does for revoked access);
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- The team password gates only opening a team in the sidebar; team data is gated by team membership (as before). Whether the password should gate anything on the server is a product decision.
+- The client shows nothing when the server refuses an edit (`PAGE_NOT_EDITABLE`, `ACCESS_REVOKED`); edits typed after that are not saved until the page is reloaded.
+- A restore re-reads every open document of the page, so unsaved in-memory edits on it are replaced by the database content (as version restore does).
+- Access notices reach only sockets connected to the same server process.
+- Still open from §18: realtime connections stay open after account deactivation; two browser specs outside every CI list fail on the base.
