@@ -364,7 +364,8 @@ test.describe('AI is granted per member (screens)', () => {
       expect(aiRequests, 'no /api/ai/* request while typing a search').toEqual([]);
 
       // ── Automation: the AI summary option is disabled, with the same notice ──
-      await member.page.goto('/automation');
+      // Workflows belong to a team, so they are created in the team's automation screen.
+      await member.page.goto(`/teams/p5b-notgranted-team-${world.stamp}/automation`);
       await member.page
         .getByRole('button', { name: /워크플로우 (만들기|생성)|새 워크플로우/ })
         .first()

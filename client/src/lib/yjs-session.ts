@@ -81,6 +81,10 @@ export class YjsSession {
   private detachDoc: (() => void) | null = null;
   // The blocks as they were when a synced connection last dropped (to find offline edits)
   private baseline: Block[] | null = null;
+  // The blocks as this person last saw them, kept from the moment the server refused an edit or a
+  // save: they may hold text nobody else has, and the page's next contents can arrive before the
+  // right to edit does
+  private refused: Block[] | null = null;
   // Server updates held back while a person is composing text
   private held: Uint8Array[] = [];
 
@@ -226,17 +230,25 @@ export class YjsSession {
       } else {
         // First join, or the server rebuilt the document: start from a fresh one.
         let lost: OfflineChanges | null = null;
+        const refused = this.refused;
         if (this.doc) {
-          if (this.baseline) lost = changesSince(this.baseline, readBlocks(this.doc));
+          if (this.baseline && !refused) lost = changesSince(this.baseline, readBlocks(this.doc));
           this.detachDoc?.();
           this.doc.destroy();
         }
         this.doc = new Y.Doc();
         this.detachDoc = this.attach(this.doc);
         this.applyFromServer(bytes);
+        if (refused) {
+          // The server took none of the last edits here, and which ones is not known (one it had
+          // applied may have failed to save), so what the page does not hold now is handed back.
+          const missing = changesSince(readBlocks(this.doc), refused);
+          if (missing && missing.blocks.length > 0) lost = { ...missing, removed: 0 };
+        }
         if (lost) this.options.onOfflineChanges?.(lost);
       }
       this.epoch = data.epoch;
+      this.refused = null;
       this.synced = true;
       this.baseline = readBlocks(this.doc!);
       this.status({ userCount: data.userCount });
@@ -261,17 +273,11 @@ export class YjsSession {
   // The server decided this person's right to edit again (access changed, or the page came back
   // from the trash).
   private onRights = (data: { canEdit?: boolean }) => {
-    if (data?.canEdit === false) this.loseRight();
+    if (data?.canEdit === false) this.canEdit = false;
     // Edits the server refused may be in this document, and what follows them would not apply
     // there: joining again brings the two into step, or starts from the server's new document.
     else if (data?.canEdit === true && !this.canEdit && this.socket.connected) this.join();
   };
-
-  /** Stops editing; what the document holds now is what the server is known to have seen. */
-  private loseRight() {
-    if (this.canEdit && this.doc && this.synced) this.baseline = readBlocks(this.doc);
-    this.canEdit = false;
-  }
 
   private onServerUpdate = (data: { update: string }) => {
     // Until the server's state has arrived, that state includes this update
@@ -299,7 +305,8 @@ export class YjsSession {
       data.code === 'ACCESS_REVOKED' ||
       data.code === 'PAGE_NOT_EDITABLE'
     ) {
-      this.loseRight();
+      this.canEdit = false;
+      if (this.doc) this.refused ??= readBlocks(this.doc);
     }
     this.options.onError?.(data.message, data.code);
   };
@@ -340,10 +347,10 @@ export class YjsSession {
 
     const onAfter = (transaction: Y.Transaction) => {
       if (transaction.changed.size === 0) return;
-      this.options.onBlocksChange(
-        readBlocks(doc),
-        transaction.origin === LOCAL_ORIGIN ? 'local' : 'remote'
-      );
+      const local = transaction.origin === LOCAL_ORIGIN;
+      const blocks = readBlocks(doc);
+      if (local && this.refused) this.refused = blocks;
+      this.options.onBlocksChange(blocks, local ? 'local' : 'remote');
     };
 
     doc.on('update', onUpdate);

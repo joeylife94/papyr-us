@@ -460,7 +460,11 @@ describe('a right to edit that is lost and comes back', () => {
     }
     expect(ids(serverBlocks())).toEqual(['r1']);
     // What could not be kept is handed back
-    expect(a.offline.flatMap((change) => change.blocks.map((x) => x.id))).toContain('ghost');
+    const handedBack = a.offline.flatMap((change) => change.blocks.map((x) => [x.id, x.text]));
+    expect(handedBack).toEqual([
+      ['b1', 'typed while trashed'],
+      ['ghost', 'late'],
+    ]);
   });
 
   it('follows a change of the person’s access to the page, both ways', async () => {

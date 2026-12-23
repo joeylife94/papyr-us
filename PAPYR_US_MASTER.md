@@ -6,7 +6,7 @@ type: 'project-master'
 status: 'authoritative-contract'
 version: '1.09'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
-current_phase: 'Issue #124 — X0, X1a, X1b and X1c done; X1d next, alongside the collaboration packages of §10'
+current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
 last_updated: '2026-12-23'
 repository: 'joeylife94/papyr-us'
@@ -34,9 +34,9 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 **Current destination:** `ENTERPRISE READINESS — Issue #124` (owner direction change, 2026-11-02)
 
-**Current bounded milestone:** `#124 X1c — organization management` (done with the change that carries this version, §10)
+**Current bounded milestone:** `One integrated collaboration release` (§24), which completes `#124 X1`
 
-**Progression state:** `X0 MERGED (PR #125) · X1a MERGED (PR #149) · X1b DONE (PR #152, open) · X1c DONE (this change) · X1d NEXT`
+**Progression state:** `X0 MERGED (PR #125) · X1a MERGED (PR #149) · X1b MERGED (PR #152) · X1c DONE (PR #156) · X1d DONE (PR #164) · integrated in PR #179 (§24)`
 
 **Checkpoint:** `main` = `d2f092b240d5ffe0937dd6d487934e32d5a631f3` (2026-11-09). See §7, §8 and [`docs/checkpoints/2026-11-11-checkpoint-1.md`](docs/checkpoints/2026-11-11-checkpoint-1.md).
 
@@ -49,7 +49,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 - Issue #69 / PR #70 D1-02 existing-user admission + revocation — **ACCEPTED / MERGED / CLOSED**.
 - D1 — **ACCEPTED / FROZEN**.
 - Post-D1 product surface (Issues #76, #101, #103, #111, #113, #133–#137) — **MERGED / CLOSED** (§7).
-- Issue #124 X0 / PR #125, X1a / PR #149 — **MERGED**; X1b — **DONE** (§9, PR #152); X1c — **DONE** with the change that carries this version (§10); Issue #124 remains **OPEN**.
+- Issue #124 X0 / PR #125, X1a / PR #149 — **MERGED**; X1b / PR #152 — **MERGED**; X1c (§10) and X1d (§15) — **DONE** with the change that carries this version; Issue #124 remains **OPEN**.
 - Issue #174 / PR #176 (GAP-007 dependencies) and PR #177 (password-check routes) — **MERGED**; `main` at `f756534` runs on the Firebat host (§23).
 - The collaboration packages of §10–§22 (PRs #154, #156, #158–#172 without #157) — **INTEGRATED** with the change that carries this version (§24).
 - Issue #72 / PR #73 (D2-01 invitations) — **DRAFT / PAUSED**; absorbed into #124 X5.
@@ -877,7 +877,7 @@ On the package head, Linux container, local PostgreSQL 16, the container's Chrom
 - The reader view has no per-block marker; readers who may comment pick the block in the panel.
 - On a page with no stored blocks (content only), block ids are derived from the content; a thread anchored there counts as attached only while that block's text still matches its excerpt, so editing or moving that text before the page is first saved from the block editor shows the thread as "the block was deleted".
 - The excerpt is frozen when the thread is created; deleting a top-level comment leaves its replies (as before).
-- After the toggle/indent package (#170) merges, Tab indents in text blocks, so the comment button is reached after Escape; markers inside a collapsed toggle are hidden while the panel still lists their threads.
+- With the toggle/indent package (§21), Tab indents in text blocks, so the comment button is reached after Escape; markers inside a collapsed toggle are hidden while the panel still lists their threads.
 - On a page with public comment access, any signed-in account that may comment can resolve its threads (the rule above; rate limited).
 
 ## 23. Dependency Security, Password Checks and Host Deploy (2026-12-23)
@@ -922,15 +922,27 @@ What had to be decided where packages met:
 
 ### Actually Executed
 
-- server suite — 2875 tests **PASS**; unit — 1187 **PASS**; domain, contract, smoke — 27, 21, 21 **PASS**; Layer 4 on PostgreSQL 16 — 624 tests **PASS**; static checks and build — **PASS**;
-- browser suites, the Firebat gate and GAP-007: CI on the pull request that carries this version.
+- server suite, unit, domain, contract, smoke, Layer 4 on PostgreSQL 16, static checks and build — **PASS**; the counts are on PR #179;
+- browser: the realtime specs and `editor-toggle-indent` with `FEATURE_COLLABORATION=true` — **PASS**; the other browser suites, the Firebat gate and GAP-007 run in CI on PR #179;
+- one independent review of the merge resolutions: one defect (refused text not handed back after a restore from the trash), fixed with a test;
+- rehearsal on an isolated copy of the host's backup: migrations `0024`–`0032` applied, applied again without change, accounts and page contents identical; sign-up, sign-in, teams, pages and the password checks on the new image — **PASS**;
+- rollback rehearsal: the image of `f756534` on the migrated schema signs in, creates teams and pages, saves, comments, lists notifications and uses the trash — **PASS**.
+
+### Rollback
+
+Put the previous app image back and leave the schema as it is; if the data itself is wrong, restore the backup taken before the deploy. Not `apply-organizations-schema.mjs --down`: it goes back through `0022`, which `f756534` needs. Not the previous `migrate` image: its schema push could drop the new columns and tables.
 
 ### Not Verified
 
-- these packages on the Firebat host: migrations `0024`–`0032` are rehearsed on a copy of its backup first;
+- these packages on the Firebat host itself;
 - `FEATURE_COLLABORATION` on, on a real host;
 - the images in `Dockerfile.firebat` under GAP-007 (§23).
 
+### Known limits
+
+- Two first joins of a document at the same moment (realtime on, right after a restart) can build two server documents; the pattern is older than this change and must be fixed before `FEATURE_COLLABORATION` is turned on by default.
+- A thread on a block of an imported page shows "the block was deleted" once that block's text is edited, also after the page was saved.
+
 ### Exact Next Action
 
-Rehearse migrations `0024`–`0032` and their rollback on an isolated backup copy, then deploy to the Firebat host.
+Deploy to the Firebat host after the owner approves it; then fix the two limits above.
