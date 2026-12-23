@@ -236,6 +236,29 @@ describe('a save the server owes', () => {
     await until(() => stored()[0] === 'left behind');
   });
 
+  it('gives its place to a new document only after those that have nothing to save', async () => {
+    const cfg = (manager as any).cfg;
+    const maxDocs = cfg.maxDocs;
+    const now = Date.now();
+    const kept = await manager.getOrCreate(DOC, PAGE_ID);
+    const clean = await manager.getOrCreate('page-72', PAGE_ID);
+    Object.assign(kept, { dirty: true, lastAccessAt: now - 1000 });
+    clean.lastAccessAt = now;
+    failing = true;
+    try {
+      cfg.maxDocs = 2;
+      await manager.getOrCreate('page-73', PAGE_ID);
+      await until(() => !manager.getDoc('page-72'));
+      expect(manager.getDoc(DOC)).toBe(kept);
+    } finally {
+      cfg.maxDocs = maxDocs;
+      failing = false;
+      kept.dirty = false;
+      await manager.unloadDoc('page-72', 'ttl');
+      await manager.unloadDoc('page-73', 'ttl');
+    }
+  });
+
   it('does not unload a document someone joined during its last save', async () => {
     const a = browser();
     await a.ready();

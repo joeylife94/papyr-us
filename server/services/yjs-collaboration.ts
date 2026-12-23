@@ -504,7 +504,8 @@ export class YjsCollaborationManager {
       );
     }
 
-    candidates.sort((a, b) => a.lastAccessAt - b.lastAccessAt);
+    // Those with nothing left to save first: one that cannot be saved stays (see unloadDoc)
+    candidates.sort((a, b) => Number(a.dirty) - Number(b.dirty) || a.lastAccessAt - b.lastAccessAt);
     const victim = candidates[0];
     void this.unloadDoc(victim.documentId, 'eviction');
   }
