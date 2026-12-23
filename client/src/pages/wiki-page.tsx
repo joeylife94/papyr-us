@@ -24,6 +24,11 @@ import { UnlinkedMentions } from '@/components/page/unlinked-mentions';
 import { PageHistory } from '@/components/page-history';
 import { BlockEditor } from '@/components/blocks/block-editor';
 import { PageReaderBody } from '@/components/database/page-reader-body';
+import { OfflineChangesNotice } from '@/components/blocks/offline-changes-notice';
+import type { OfflineChanges, RealtimeBody } from '@/hooks/useYjsCollaboration';
+import { recordRestBody, sameBody, type RestBody } from '@/lib/body-handover';
+import { normalizeBlockTree } from '@shared/block-tree';
+import { changesSince } from '@shared/yjs-blocks';
 import {
   PageProperties,
   PageTitle,
@@ -625,6 +630,18 @@ function EditablePageBody({
   const [cover, setCover] = useState<PageCoverValue | null>(() => readPageCover(page.metadata));
   const { data: folders = [] } = useQuery<string[]>({ queryKey: ['/api/folders'] });
 
+  // Who saves the body (Master §25). While a realtime document holds the page, only it does;
+  // otherwise the REST autosave does, like every other field. The handle is read at the moment of
+  // an edit; `realtime` is what the header shows.
+  const realtimeRef = useRef<RealtimeBody | null>(null);
+  const [realtime, setRealtime] = useState({ owns: false, synced: false });
+  const [bodyEdited, setBodyEdited] = useState(false);
+  // Body edits made over REST that a realtime document has yet to take over
+  const restBodyRef = useRef<RestBody | null>(null);
+  // Set while a dropped document's edits are being handed back: no body save meanwhile
+  const handingBackRef = useRef(false);
+  const [unsavedChanges, setUnsavedChanges] = useState<OfflineChanges | null>(null);
+
   // Show these fields of `source` in the editor in place of what is on screen. Called when the
   // stored page differs from what the editor shows in fields the person is not writing (or after
   // loading the latest page), before anything is saved on top of them.
@@ -634,6 +651,7 @@ function EditablePageBody({
         setTitle(source.title);
         setTitleReplace((previous) => ({ token: (previous?.token ?? 0) + 1, text: source.title }));
       } else if (field === 'blocks') {
+        restBodyRef.current = null;
         blocksRef.current = initialBlocksFor(source);
         setBlocks(blocksRef.current);
         bodyEpochRef.current += 1;
@@ -647,32 +665,96 @@ function EditablePageBody({
   const showPage = (source: PageWithRevision) =>
     adoptFields(source, ['title', 'blocks', 'tags', 'folder', 'icon', 'cover']);
 
-  const { status, queue, flush, flushSaved, reset, conflict, loadLatest, keepMine } =
-    usePageAutosave(page.id, {
-      // Saves name the revision this editor loaded (WP1); with realtime collaboration on, the
-      // collaboration server saves the page itself and a client's base would always be stale.
-      page,
-      guarded: !flags.FEATURE_COLLABORATION,
-      adopt: adoptFields,
-      // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
-      writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
-      onSaved: () => {
-        // Lists and the sidebar show titles, icons and folders; refresh them quietly.
-        void invalidatePageLists(queryClient);
-      },
-    });
+  const {
+    status,
+    queue,
+    flush,
+    flushSaved,
+    reset,
+    conflict,
+    loadLatest,
+    keepMine,
+    releaseBody,
+    discardBody,
+    keepBody,
+  } = usePageAutosave(page.id, {
+    // Saves name the revision this editor loaded (WP1); with realtime collaboration on, the
+    // collaboration server saves the page itself and a client's base would always be stale.
+    page,
+    guarded: !flags.FEATURE_COLLABORATION,
+    adopt: adoptFields,
+    // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
+    writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
+    onSaved: () => {
+      // Lists and the sidebar show titles, icons and folders; refresh them quietly.
+      void invalidatePageLists(queryClient);
+    },
+  });
 
   // The epoch this render's callbacks belong to.
   const emitterEpoch = bodyEpoch;
   const content = useMemo(() => blocksToContent(blocks), [blocks]);
   useEffect(() => onContentChange(content), [content, onContentChange]);
   useEffect(() => onBlocksChange(blocks), [blocks]);
+  const readStoredPage = async (): Promise<PageWithRevision | null> => {
+    try {
+      const res = await fetch(`/api/pages/${page.id}`, { credentials: 'include' });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Everything typed is stored: the fields REST saves and, while a realtime document holds the
+  // page, the body through it.
+  const saveEverything = async () => {
+    if (!(await flushSaved())) return false;
+    const body = realtimeRef.current;
+    if (!body?.owns()) return true;
+    try {
+      await body.save();
+      return true;
+    } catch {
+      // The server limits how often it saves on request; an earlier save may already hold it all
+      const stored = await readStoredPage();
+      return !!stored && sameBody(initialBlocksFor(stored), blocksRef.current);
+    }
+  };
   useEffect(() => {
-    flushEditsRef.current = flushSaved;
+    flushEditsRef.current = saveEverything;
     return () => {
       flushEditsRef.current = async () => true;
     };
   }, [flushSaved, flushEditsRef]);
+
+  const realtimeBody = {
+    handle: realtimeRef,
+    onStatus: setRealtime,
+    // A document is about to hold the page: what REST still has to send goes out first
+    takeOver: () => {
+      const held = restBodyRef.current;
+      restBodyRef.current = null;
+      void releaseBody();
+      return held;
+    },
+    // The document is gone for good. The editor shows the stored page again, and what that does
+    // not hold is handed to the person instead of being saved over it.
+    onDropped: (unsaved: OfflineChanges | null) => {
+      handingBackRef.current = true;
+      discardBody();
+      void readStoredPage().then((stored) => {
+        handingBackRef.current = false;
+        if (!stored) {
+          setUnsavedChanges(unsaved);
+          return;
+        }
+        const latest = normalizeBlockTree(initialBlocksFor(stored));
+        setUnsavedChanges(changesSince(latest, blocksRef.current));
+        if (!sameBody(latest, blocksRef.current)) adoptFields(stored, ['blocks']);
+      });
+    },
+    onLeftUnsaved: (left: Block[]) => void keepBody(left),
+  };
 
   // A restore replaced the page: drop unsent edits and show the restored state. The history
   // panel stays mounted (it lives in `actions`), so it can report and be closed normally.
@@ -713,6 +795,8 @@ function EditablePageBody({
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void flush();
+        // A body held by a realtime document is stored by that document
+        if (realtimeRef.current?.owns()) void realtimeRef.current.save().catch(() => undefined);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -725,6 +809,14 @@ function EditablePageBody({
     queue({ cover: next });
   };
 
+  // A body edit is shown as saved only while the document that holds it is in step with the server
+  const shownStatus =
+    realtime.owns && bodyEdited && (status === 'idle' || status === 'saved')
+      ? realtime.synced
+        ? 'saved'
+        : 'pending'
+      : status;
+
   const focusFirstBlock = () => {
     document.querySelector<HTMLTextAreaElement>('[data-page-body] textarea')?.focus();
   };
@@ -734,7 +826,7 @@ function EditablePageBody({
       {breadcrumb(title, icon)}
       <header className="mb-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SaveStatus status={status} />
+          <SaveStatus status={shownStatus} />
         </div>
         {conflict && (
           <SaveConflictNotice
@@ -791,14 +883,26 @@ function EditablePageBody({
         {actions}
       </header>
       <div data-page-body ref={bodyRef} className="min-w-0">
+        {unsavedChanges && (
+          <OfflineChangesNotice
+            changes={unsavedChanges}
+            onDismiss={() => setUnsavedChanges(null)}
+          />
+        )}
         <BlockEditor
           key={bodyEpoch}
           blocks={blocks}
           onChange={(next) => {
             if (emitterEpoch !== bodyEpochRef.current) return;
             if (jsonEqual(next, blocksRef.current)) return;
+            const before = blocksRef.current;
             blocksRef.current = next;
             setBlocks(next);
+            setBodyEdited(true);
+            if (realtimeRef.current?.owns() || handingBackRef.current) return;
+            if (flags.FEATURE_COLLABORATION) {
+              restBodyRef.current = recordRestBody(restBodyRef.current, before, next);
+            }
             queue({ blocks: next });
           }}
           teamName={teamName}
@@ -809,6 +913,7 @@ function EditablePageBody({
           useYjs={true}
           linkTeamId={page.teamId}
           blockComments={blockComments}
+          realtimeBody={realtimeBody}
         />
       </div>
     </>

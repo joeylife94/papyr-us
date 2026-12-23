@@ -69,7 +69,11 @@ import {
 import { useCollaboration } from '@/lib/socket';
 import { Badge } from '@/components/ui/badge';
 import { collaborationSync } from '@/lib/collaboration';
-import { useYjsCollaboration, type OfflineChanges } from '@/hooks/useYjsCollaboration';
+import {
+  useYjsCollaboration,
+  type OfflineChanges,
+  type RealtimeBodyOwner,
+} from '@/hooks/useYjsCollaboration';
 import { OfflineChangesNotice } from './offline-changes-notice';
 import { UserCursors } from '@/components/collaboration/user-cursor';
 import { useFeatureFlags } from '@/features/FeatureFlagsContext';
@@ -93,6 +97,8 @@ interface BlockEditorProps {
     counts: Record<string, number>;
     onOpen: (blockId: string) => void;
   };
+  /** Told when a realtime document holds the body, so the page knows who saves it. */
+  realtimeBody?: RealtimeBodyOwner;
 }
 
 /** Block types whose text Tab and Shift+Tab indent. Code keeps Tab as text, tables keep it for
@@ -123,6 +129,7 @@ export function BlockEditor({
   useYjs = false, // Default to false for backward compatibility
   linkTeamId = null,
   blockComments,
+  realtimeBody,
 }: BlockEditorProps) {
   const { flags } = useFeatureFlags();
   // Nesting as the server stores it (indent clamped, parentId recomputed): what is shown, edited
@@ -262,11 +269,27 @@ export function BlockEditor({
       console.error('[Yjs] Collaboration error:', error);
     },
     onOfflineChanges: setOfflineChanges,
+    body: realtimeBody,
   });
   // Edits go to the shared document as soon as this browser holds one, also while the connection
   // is down: they merge when it returns, or are handed back (offlineChanges) if the server has
   // rebuilt the document meanwhile. Before the first sync there is nothing to merge into.
   const sharedDoc = useYjs && yjsCollaboration.hasDocument;
+
+  const { ownsBody, saveToDatabase } = yjsCollaboration;
+  const realtimeHandle = realtimeBody?.handle;
+  useEffect(() => {
+    if (!realtimeHandle) return;
+    realtimeHandle.current = { owns: ownsBody, save: saveToDatabase };
+    return () => {
+      realtimeHandle.current = null;
+    };
+  }, [realtimeHandle, ownsBody, saveToDatabase]);
+  const bodySynced =
+    yjsCollaboration.isConnected && yjsCollaboration.isSynced && yjsCollaboration.canEdit;
+  useEffect(() => {
+    realtimeBody?.onStatus({ owns: sharedDoc, synced: bodySynced });
+  }, [sharedDoc, bodySynced]);
 
   // The caret after the person's edit of this block's text, so a repeated text is edited at the
   // caret (see diffText).

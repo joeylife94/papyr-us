@@ -145,7 +145,7 @@ jobs:
       - name: Run realtime collaboration specs (flag on)
         env:
           FEATURE_COLLABORATION: 'true'
-        run: npx playwright test tests/security-collab-access-revocation.spec.ts tests/collaboration-concurrent.spec.ts tests/collaboration-sync.spec.ts tests/markdown-shortcuts.spec.ts --project=chromium --workers=1 --reporter=dot
+        run: npx playwright test tests/security-collab-access-revocation.spec.ts tests/collaboration-concurrent.spec.ts tests/collaboration-sync.spec.ts tests/realtime-body-save.spec.ts tests/markdown-shortcuts.spec.ts --project=chromium --workers=1 --reporter=dot
 
       - name: Upload Playwright HTML report
         if: failure()
