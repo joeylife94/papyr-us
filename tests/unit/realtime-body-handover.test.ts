@@ -240,7 +240,7 @@ describe('asking the server to store the document', () => {
     await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
     const { requestId } = socket.sent('yjs:save')[0][1];
     socket.receive('yjs:saved', { success: true, requestId: 'an earlier one' });
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(done).not.toHaveBeenCalled();
     socket.receive('yjs:saved', { success: true, requestId });
     await vi.waitFor(() => expect(done).toHaveBeenCalled());
