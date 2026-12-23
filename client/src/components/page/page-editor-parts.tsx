@@ -82,7 +82,7 @@ export function PageTitle({
   );
 }
 
-export function SaveStatus({ status }: { status: AutosaveStatus | 'too-large' }) {
+export function SaveStatus({ status }: { status: AutosaveStatus | 'too-large' | 'held' }) {
   const label =
     status === 'saving'
       ? '저장 중…'
@@ -96,23 +96,26 @@ export function SaveStatus({ status }: { status: AutosaveStatus | 'too-large' })
               ? '저장되지 않음 · 다른 곳에서 바뀜'
               : status === 'too-large'
                 ? '저장 실패 · 편집이 너무 큽니다'
-                : '';
+                : status === 'held'
+                  ? '저장되지 않음 · 실시간 편집 중'
+                  : '';
   return (
     <span
       role="status"
       aria-live="polite"
       className={cn(
         'inline-flex min-h-6 items-center gap-1.5 font-mono text-xs',
-        status === 'error' || status === 'conflict' || status === 'too-large'
+        status === 'error' || status === 'conflict' || status === 'too-large' || status === 'held'
           ? 'text-destructive'
           : 'text-muted-foreground'
       )}
     >
       {status === 'saving' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
       {status === 'saved' && <Check className="h-3.5 w-3.5 text-highlight" aria-hidden="true" />}
-      {(status === 'error' || status === 'conflict' || status === 'too-large') && (
-        <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-      )}
+      {(status === 'error' ||
+        status === 'conflict' ||
+        status === 'too-large' ||
+        status === 'held') && <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />}
       {label}
     </span>
   );
@@ -139,6 +142,8 @@ interface SaveConflictNoticeProps {
   theirs: PageWithRevision;
   onLoadLatest: () => void;
   onKeepMine: () => void;
+  /** Refused because the page is being edited in realtime, not because it changed. */
+  realtimeOpen?: boolean;
 }
 
 const FIELD_LABEL: Record<PageField, string> = {
@@ -186,6 +191,7 @@ export function SaveConflictNotice({
   theirs,
   onLoadLatest,
   onKeepMine,
+  realtimeOpen,
 }: SaveConflictNoticeProps) {
   return (
     <section
@@ -199,12 +205,16 @@ export function SaveConflictNotice({
         <div className="min-w-0 flex-1 space-y-3">
           <div className="space-y-1">
             <h2 id="page-save-conflict-title" className="text-sm font-semibold text-foreground">
-              이 문서가 다른 곳에서 수정되었습니다
+              {realtimeOpen
+                ? '실시간으로 편집 중인 문서입니다'
+                : '이 문서가 다른 곳에서 수정되었습니다'}
             </h2>
             <p className="text-[13px] leading-relaxed text-foreground-secondary">
-              {fields.length > 0
-                ? '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌었고 내가 고친 부분과 겹쳐 저장하지 않았습니다. 자동 저장은 멈췄고, 아래에서 어느 쪽을 쓸지 고를 수 있습니다.'
-                : '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌어 저장하지 않았습니다. 자동 저장은 멈췄고, 어느 쪽을 쓸지 고를 수 있습니다. 내가 고친 부분이 바뀐 부분과 겹치는지는 알 수 없습니다.'}
+              {realtimeOpen
+                ? '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다. 자동 저장은 멈췄습니다.'
+                : fields.length > 0
+                  ? '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌었고 내가 고친 부분과 겹쳐 저장하지 않았습니다. 자동 저장은 멈췄고, 아래에서 어느 쪽을 쓸지 고를 수 있습니다.'
+                  : '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌어 저장하지 않았습니다. 자동 저장은 멈췄고, 어느 쪽을 쓸지 고를 수 있습니다. 내가 고친 부분이 바뀐 부분과 겹치는지는 알 수 없습니다.'}
             </p>
           </div>
           {fields.map((field) => {

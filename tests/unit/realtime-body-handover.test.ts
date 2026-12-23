@@ -385,6 +385,7 @@ describe('the REST autosave hands the body over', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(onBodyKept).toHaveBeenCalledTimes(1);
     expect(controller.getSnapshot().status).toBe('conflict');
+    expect(controller.getSnapshot().conflict?.realtimeOpen).toBe(true);
     expect(controller.hasPendingEdits).toBe(true);
   });
 

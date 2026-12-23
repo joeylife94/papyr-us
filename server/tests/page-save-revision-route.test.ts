@@ -437,15 +437,23 @@ describe('a body write while people are in the realtime document', () => {
 describe('savePage with the body held by a realtime document', () => {
   it('keeps the refused text as a version', async () => {
     const kept: string[] = [];
+    const labels: string[] = [];
     const store = {
       getPage: async () => ({ ...stored }) as any,
       updatePage: vi.fn(),
-      snapshotVersion: async (page: any) => void kept.push(page.blocks[0].content),
+      snapshotVersion: async (page: any, description: string) => {
+        kept.push(page.blocks[0].content);
+        labels.push(description);
+      },
     };
     await expect(
       savePage(store, PAGE, { blocks: block('typed') }, 'autosave', { bodyInDocument: true })
     ).rejects.toMatchObject({ realtimeOpen: true });
     expect(kept).toEqual(['first', 'typed']);
+    expect(labels).toEqual([
+      'Latest when a save was refused',
+      'Not saved: page open in realtime editing',
+    ]);
     expect(store.updatePage).not.toHaveBeenCalled();
   });
 });

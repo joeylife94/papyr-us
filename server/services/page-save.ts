@@ -85,12 +85,16 @@ export interface PageSaveStore {
   ): Promise<void>;
 }
 
+/** The label of a version kept because the page's realtime document held the body. */
+const REFUSED_WHILE_OPEN = 'Not saved: page open in realtime editing';
+
 export interface SaveOptions {
   /** The revision of the page the change was based on; a stale one refuses the save. */
   baseRevision?: string;
   /**
-   * People are in the page's realtime document, which is what saves the body: a save that carries
-   * blocks is refused whole, like a stale one, and what it carried is kept as a version.
+   * The page's realtime document holds the body (people are in it, or it has changes to save): a
+   * save that carries blocks is refused whole, like a stale one, and what it carried is kept as a
+   * version.
    */
   bodyInDocument?: boolean;
 }
@@ -264,7 +268,7 @@ export async function savePage(
   // being shown the page it belongs to. A refused save that carries a change keeps it (and the
   // page as it is) in the history; one that carries none has no text to keep.
   if (before && options.bodyInDocument && data.blocks !== undefined) {
-    if (changed.length > 0) await keepRefusedWrite(store, before, data);
+    if (changed.length > 0) await keepRefusedWrite(store, before, data, REFUSED_WHILE_OPEN);
     throw new PageRevisionConflictError(before, true);
   }
   if (before && baseRevision !== undefined && baseRevision !== pageRevision(before)) {
@@ -345,7 +349,12 @@ export async function savePage(
  * it is now (unless a version already holds it) and, when the refused save changes the
  * title or body, the text it carried. The page itself is not written.
  */
-async function keepRefusedWrite(store: PageSaveStore, current: WikiPage, data: UpdateWikiPage) {
+async function keepRefusedWrite(
+  store: PageSaveStore,
+  current: WikiPage,
+  data: UpdateWikiPage,
+  description = 'Not saved: based on an older revision'
+) {
   await snapshotSafely(store, current, 'Latest when a save was refused', {
     unlessKept: true,
   });
@@ -356,7 +365,7 @@ async function keepRefusedWrite(store: PageSaveStore, current: WikiPage, data: U
     content: data.content ?? current.content,
     blocks: data.blocks ?? current.blocks,
   } as WikiPage;
-  await snapshotSafely(store, refused, 'Not saved: based on an older revision', {
+  await snapshotSafely(store, refused, description, {
     unlessKept: true,
   });
 }

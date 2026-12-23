@@ -1011,9 +1011,13 @@ export class YjsCollaborationManager {
 // Exposed for diagnostics/testing
 let yjsManager: YjsCollaborationManager | null = null;
 
-/** Whether anyone is connected to a loaded realtime document of this page. */
+/**
+ * Whether a loaded realtime document of this page holds its body: someone is in it, or it has
+ * changes still to be saved.
+ */
 export function hasOpenDocument(pageId: number): boolean {
-  return (yjsManager?.getUserCount(`page-${pageId}`) ?? 0) > 0;
+  const doc = yjsManager?.getDoc(`page-${pageId}`);
+  return !!doc && (doc.clients.size > 0 || doc.dirty || doc.saving !== undefined);
 }
 
 /** After a restore: push the restored blocks into any open collaborative document. */

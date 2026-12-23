@@ -1043,7 +1043,7 @@ export async function registerRoutes(
     const parsed = baseRevisionSchema.safeParse(value);
     return parsed.success ? parsed.data : null;
   };
-  // Whether people are in the page's realtime document, which then is what saves the body
+  // Whether the page's realtime document holds the body, which then is what saves it
   const bodyInDocument = async (pageId: number) => {
     if (!featureFlags.FEATURE_COLLABORATION) return false;
     const { hasOpenDocument } = await import('./services/yjs-collaboration.js');

@@ -67,6 +67,8 @@ export interface SaveConflict {
    * takes it from the stored page, and the notice shows it as changed elsewhere only.
    */
   mine: PageField[];
+  /** Refused because the page's realtime document holds the body, not because it changed. */
+  realtimeOpen?: boolean;
 }
 
 export interface AutosaveSnapshot {
@@ -266,7 +268,7 @@ export class AutosaveController {
         this.collidingFields(open.page)
       );
       if (next.fields.join() !== open.fields.join() || next.mine.join() !== open.mine.join()) {
-        this.set({ conflict: next });
+        this.set({ conflict: { ...next, realtimeOpen: open.realtimeOpen } });
       }
       return;
     }
@@ -327,12 +329,12 @@ export class AutosaveController {
    * Keep a body the realtime server does not have. The page is read again: if it still holds what
    * the server last had from this editor, nobody changed it since and the body is written on that
    * revision. Otherwise the save names a base that is refused, and the server keeps the text as a
-   * version ('kept').
+   * version ('kept'); 'held' when it is kept because the page's realtime document holds the body.
    */
   async keepBody(
     blocks: Block[],
     confirmed: Block[]
-  ): Promise<'stored' | 'written' | 'kept' | 'failed'> {
+  ): Promise<'stored' | 'written' | 'kept' | 'held' | 'failed'> {
     try {
       const read = await this.fetchImpl(`/api/pages/${this.pageId}`, { credentials: 'include' });
       if (!read.ok) return 'failed';
@@ -346,7 +348,10 @@ export class AutosaveController {
         body: JSON.stringify({ blocks, baseRevision: unchanged || 'unconfirmed' }),
         credentials: 'include',
       });
-      if (res.status === 409) return 'kept';
+      if (res.status === 409) {
+        const refused = await res.json().catch(() => null);
+        return refused?.realtimeOpen ? 'held' : 'kept';
+      }
       return res.ok ? 'written' : 'failed';
     } catch {
       return 'failed';
@@ -510,7 +515,7 @@ export class AutosaveController {
     this.clearTimers();
     this.set({
       status: 'conflict',
-      conflict: this.conflictOf(page, currentRevision, ['blocks']),
+      conflict: { ...this.conflictOf(page, currentRevision, ['blocks']), realtimeOpen: true },
     });
     this.handlers.onBodyKept?.();
   }

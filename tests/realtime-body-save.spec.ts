@@ -405,6 +405,12 @@ test('leaving while another editor is in the document keeps the text in history,
     await expect(
       t.page.getByText('편집 내용을 문서 기록에 보관했습니다', { exact: true })
     ).toBeVisible({ timeout: 20_000 });
+    await expect(
+      t.page.getByText(
+        '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다.',
+        { exact: true }
+      )
+    ).toBeVisible();
 
     // The other editor's save, answered before the page is read again
     await other.keyboard.press('ControlOrMeta+s');

@@ -687,11 +687,13 @@ function EditablePageBody({
 
   // Text the server would not write over the page is in its history: say so, with the way there
   const keptToast = useRef<{ dismiss: () => void } | null>(null);
-  const tellKept = () => {
+  const tellKept = (realtimeOpen = true) => {
     void queryClient.invalidateQueries({ queryKey: [`/api/pages/${page.id}/versions`] });
     keptToast.current = toast({
       title: '편집 내용을 문서 기록에 보관했습니다',
-      description: '문서를 덮어쓰지 않았습니다. 저장하지 못한 편집은 버전 기록에 있습니다.',
+      description: realtimeOpen
+        ? '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다.'
+        : '문서를 덮어쓰지 않았습니다. 저장하지 못한 편집은 버전 기록에 있습니다.',
       action: (
         <ToastAction altText="문서 기록 보기" asChild>
           <Link to={`/page/${page.slug}?history=1`}>문서 기록 보기</Link>
@@ -719,7 +721,7 @@ function EditablePageBody({
     page,
     guarded: !flags.FEATURE_COLLABORATION,
     adopt: adoptFields,
-    onBodyKept: tellKept,
+    onBodyKept: () => tellKept(),
     // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
     writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
     onSaved: () => {
@@ -798,8 +800,8 @@ function EditablePageBody({
     },
     onLeftUnsaved: ({ blocks: left, confirmed }: UnsavedBody) => {
       void keepBody(left, confirmed).then((outcome) => {
-        if (outcome === 'kept') {
-          tellKept();
+        if (outcome === 'kept' || outcome === 'held') {
+          tellKept(outcome === 'held');
         } else if (outcome === 'failed') {
           toast({ title: '마지막 편집을 저장하지 못했습니다', variant: 'destructive' });
         }
@@ -864,11 +866,13 @@ function EditablePageBody({
   // A body edit is shown as saved only while the document that holds it is in step with the server
   const shownStatus = realtime.tooLarge
     ? 'too-large'
-    : realtime.owns && bodyEdited && (status === 'idle' || status === 'saved')
-      ? realtime.synced
-        ? 'saved'
-        : 'pending'
-      : status;
+    : conflict?.realtimeOpen
+      ? 'held'
+      : realtime.owns && bodyEdited && (status === 'idle' || status === 'saved')
+        ? realtime.synced
+          ? 'saved'
+          : 'pending'
+        : status;
 
   const focusFirstBlock = () => {
     document.querySelector<HTMLTextAreaElement>('[data-page-body] textarea')?.focus();
@@ -889,6 +893,7 @@ function EditablePageBody({
             theirs={conflict.page}
             onLoadLatest={() => void handleLoadLatest()}
             onKeepMine={keepMine}
+            realtimeOpen={conflict.realtimeOpen}
           />
         )}
         {cover && (
