@@ -170,6 +170,17 @@ export function authMiddleware(req: AuthRequest, res: Response, next: NextFuncti
   }
 }
 
+/** Like authMiddleware, and the token must name an account: `req.user.id` is a positive integer. */
+export function requireAccount(req: AuthRequest, res: Response, next: NextFunction) {
+  authMiddleware(req, res, () => {
+    const accountId = Number(req.user?.id);
+    if (!Number.isInteger(accountId) || accountId <= 0) {
+      return res.status(401).json({ message: 'Invalid token' });
+    }
+    next();
+  });
+}
+
 // Optional auth: extracts user from JWT if present, but doesn't require it
 export function optionalAuth(req: AuthRequest, _res: Response, next: NextFunction) {
   const token = getRequestToken(req);
@@ -393,6 +404,21 @@ export function writeAuthGate(req: AuthRequest, res: Response, next: NextFunctio
   if (path.startsWith('/api/auth') || path.startsWith('/api/admin')) return next();
 
   return authMiddleware(req, res, next);
+}
+
+/**
+ * Limits requests per account. Goes after requireAccount: the key is the id of the verified
+ * token, so all sessions of an account share one allowance and a refused token uses none.
+ */
+export function buildAccountRateLimiter(opts: { windowMs: number; max: number }) {
+  return rateLimit({
+    windowMs: opts.windowMs,
+    max: opts.max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => !config.rateLimitEnabled,
+    keyGenerator: (req) => `account:${Number((req as AuthRequest).user.id)}`,
+  });
 }
 
 export function buildRateLimiter(opts?: { windowMs?: number; max?: number }) {

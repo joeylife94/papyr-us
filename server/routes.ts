@@ -4,8 +4,10 @@ import { Server as SocketIoServer } from 'socket.io';
 import {
   authMiddleware,
   isPlatformAdmin,
+  requireAccount,
   requireAdmin,
   writeAuthGate,
+  buildAccountRateLimiter,
   buildRateLimiter,
   requireAuthIfEnabled,
   requirePagePermission,
@@ -2646,8 +2648,9 @@ export async function registerRoutes(
       res.json({ admin: true });
     });
 
-    // Directory password verification
-    app.post('/api/directory/verify', rlAdmin, async (req, res) => {
+    // Directory password verification: signed-in accounts only, with a small allowance each
+    const rlDirectoryVerify = buildAccountRateLimiter({ windowMs: 60_000, max: 10 });
+    app.post('/api/directory/verify', requireAccount, rlDirectoryVerify, async (req, res) => {
       try {
         const { directoryName, password } = req.body;
         const isValid = await storage.verifyDirectoryPassword(directoryName, password);
@@ -3702,7 +3705,9 @@ export async function registerRoutes(
       }
     );
 
-    app.post('/api/teams/verify', async (req, res) => {
+    // Team password verification: signed-in accounts only, with a small allowance each
+    const rlTeamVerify = buildAccountRateLimiter({ windowMs: 60_000, max: 10 });
+    app.post('/api/teams/verify', requireAccount, rlTeamVerify, async (req, res) => {
       try {
         const { teamName, password } = req.body;
         const isValid = await storage.verifyTeamPassword(teamName, password);
