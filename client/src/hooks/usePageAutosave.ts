@@ -75,6 +75,7 @@ export function usePageAutosave(
     () => ({
       queue: controller.queue.bind(controller),
       flush: controller.flush.bind(controller),
+      flushSaved: controller.flushSaved.bind(controller),
       reset: controller.reset.bind(controller),
       keepMine: controller.keepMine.bind(controller),
       loadLatest: controller.loadLatest.bind(controller),

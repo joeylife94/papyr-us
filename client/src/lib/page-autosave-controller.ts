@@ -267,6 +267,18 @@ export class AutosaveController {
     return this.send(false);
   }
 
+  /**
+   * Saves what is pending now and says whether everything typed so far is stored (false: the save
+   * failed, was refused, or more was typed meanwhile).
+   */
+  async flushSaved(): Promise<boolean> {
+    if (this.inFlight) await this.inFlight;
+    await this.send(false);
+    // A silent re-base scheduled its resend: follow it through instead of reporting it unsaved.
+    if (this.rebased) await this.send(false);
+    return !this.hasPending && !this.snapshot.conflict;
+  }
+
   async send(keepalive = false): Promise<void> {
     if (this.snapshot.conflict || !this.hasPending) return;
     // Serialize saves so an older patch can never land after a newer one.

@@ -729,3 +729,62 @@ describe('decideRefusal', () => {
     ).toEqual({ kind: 'rebase', adopt: [], settled: ['title'] });
   });
 });
+
+// A comment anchored to a block needs that block stored first (WP15), so the caller has to know
+// whether everything typed so far is saved now.
+describe('flushSaved', () => {
+  it('saves what is pending at once and says so', async () => {
+    const ctl = controller();
+    answers.push(() => savedAnswer('r2'));
+    ctl.queue({ title: 'One' });
+    expect(await ctl.flushSaved()).toBe(true);
+    expect(saves()).toHaveLength(1);
+  });
+
+  it('is true without a request when nothing is pending', async () => {
+    expect(await controller().flushSaved()).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('waits for a save in flight and sends what was typed after it', async () => {
+    const ctl = controller();
+    let release!: (r: Response) => void;
+    answers.push(
+      () => new Promise<Response>((resolve) => (release = resolve)),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ title: 'One' });
+    void ctl.flush();
+    ctl.queue({ folder: 'a' });
+    const done = ctl.flushSaved();
+    release(savedAnswer('r2'));
+    expect(await done).toBe(true);
+    expect(saves()[1].body).toEqual({ folder: 'a', baseRevision: 'r2' });
+  });
+
+  it('follows a silent re-base through to its resend', async () => {
+    const ctl = controller();
+    answers.push(
+      () => conflictAnswer(stored('r2', rev('x', 'b1'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ title: 'Mine' });
+    expect(await ctl.flushSaved()).toBe(true);
+    expect(saves()[1].body).toEqual({ title: 'Mine', baseRevision: 'r2' });
+  });
+
+  it('is false when the save fails', async () => {
+    const ctl = controller();
+    answers.push(() => Promise.reject(new Error('offline')));
+    ctl.queue({ title: 'One' });
+    expect(await ctl.flushSaved()).toBe(false);
+  });
+
+  it('is false while a conflict waits for a decision', async () => {
+    const ctl = controller();
+    answers.push(() => conflictAnswer(stored('r2', rev('other'))));
+    ctl.queue({ title: 'Mine' });
+    expect(await ctl.flushSaved()).toBe(false);
+    expect(ctl.getSnapshot().status).toBe('conflict');
+  });
+});
