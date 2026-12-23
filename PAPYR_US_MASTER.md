@@ -940,12 +940,12 @@ Put the previous app image back and leave the schema as it is; if the data itsel
 
 ### Known limits
 
-- Two first joins of a document at the same moment (realtime on, right after a restart) can build two server documents; the pattern is older than this change and must be fixed before `FEATURE_COLLABORATION` is turned on by default.
-- A thread on a block of an imported page shows "the block was deleted" once that block's text is edited, also after the page was saved.
+- Closed by §25: two first joins of a document at the same moment could build two server documents.
+- Closed: a thread on a block of an imported page showed "the block was deleted" once that block's text was edited. An anchor is now decided by position only while the page has no stored blocks; the save that stores the first blocks detaches the threads whose block had already moved, and from then on the block id is taken at its word (`server/services/comment-threads.ts`, `settleSeededAnchors` in `server/storage.ts`).
 
 ### Exact Next Action
 
-Deploy to the Firebat host after the owner approves it; then fix the two limits above.
+Done on 2026-12-23: deployed to the Firebat host with migrations `0024`–`0032` after the owner's approval. Next: §25.
 
 ## 25. Realtime Documents Keep Their Identity (2026-12-23)
 

@@ -107,6 +107,10 @@ beforeAll(async () => {
       is_published BOOLEAN NOT NULL DEFAULT TRUE, metadata JSONB DEFAULT '{}',
       deleted_at TIMESTAMP, icon TEXT, position INTEGER
     );
+    CREATE TABLE comments (
+      id SERIAL PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+      block_id TEXT, block_excerpt TEXT
+    );
     CREATE TABLE page_versions (
       id SERIAL PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
       title TEXT NOT NULL, content TEXT NOT NULL, blocks JSONB DEFAULT '[]', author TEXT NOT NULL,

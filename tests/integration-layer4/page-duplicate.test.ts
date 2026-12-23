@@ -157,6 +157,10 @@ beforeAll(async () => {
       is_published BOOLEAN NOT NULL DEFAULT TRUE, metadata JSONB DEFAULT '{}',
       deleted_at TIMESTAMP, icon TEXT, position INTEGER
     );
+    CREATE TABLE comments (
+      id SERIAL PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+      block_id TEXT, block_excerpt TEXT
+    );
   `);
   await scoped.query(migration('0012_add_advanced_blocks.sql'));
   await scoped.query(migration('0021_add_page_links.sql'));

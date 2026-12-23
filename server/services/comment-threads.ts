@@ -59,19 +59,47 @@ export function blockExcerptOf(block: StoredBlock): string | null {
 const SEEDED_BLOCK_ID = /^block_seed_\d+_\d+$/;
 
 /**
- * Whether a thread's anchor still points at its block. A stored id keeps naming its block. A seeded
- * id names a position in the page's content, so it holds only while the block at that position
- * has the same excerpt it had when the thread was made; when the content has shifted, the
- * thread's block is gone and the thread is not attached to the block that took its place.
+ * Whether a thread's anchor still points at its block. An id of a stored block keeps naming its
+ * block, whatever its text becomes. While the page has no stored blocks, an id names a position in
+ * the page's content, so it holds only while the block at that position has the same excerpt it
+ * had when the thread was made; when the content has shifted, the thread's block is gone and the
+ * thread is not attached to the block that took its place.
  */
 function anchorStillHolds(
   block: StoredBlock | undefined,
-  blockId: string,
-  storedExcerpt: string | null
+  storedExcerpt: string | null,
+  stored: boolean
 ): boolean {
   if (!block) return false;
-  if (!SEEDED_BLOCK_ID.test(blockId)) return true;
-  return blockExcerptOf(block) === storedExcerpt;
+  return stored || blockExcerptOf(block) === storedExcerpt;
+}
+
+interface PageBody {
+  id: number;
+  blocks?: unknown;
+  content?: string | null;
+}
+
+/** Whether the page's blocks are stored, and not only seeded from its content. */
+export function hasStoredBlocks(page: { blocks?: unknown } | undefined): boolean {
+  return Array.isArray(page?.blocks) && page.blocks.length > 0;
+}
+
+/**
+ * The threads whose seeded anchor does not hold on `page`, a page about to get its first stored
+ * blocks. From then on an id is taken at its word, so these must stop naming one: the block now at
+ * their position is not the one they were made on.
+ */
+export function threadsOffTheirBlock<
+  T extends { blockId: string | null; blockExcerpt: string | null },
+>(threads: T[], page: PageBody): T[] {
+  const byId = new Map(pageBlocks(blocksOfPage(page)).map((block) => [block.id, block]));
+  return threads.filter(
+    ({ blockId, blockExcerpt }) =>
+      blockId !== null &&
+      SEEDED_BLOCK_ID.test(blockId) &&
+      !anchorStillHolds(byId.get(blockId), blockExcerpt, false)
+  );
 }
 
 export interface ThreadRow {
@@ -91,7 +119,7 @@ export interface ThreadRow {
  */
 export function withThreadFields<T extends ThreadRow>(
   rows: T[],
-  blocks: unknown
+  page: PageBody | undefined
 ): Array<
   Omit<T, 'resolvedByUserId' | 'resolvedByName'> & {
     resolvedBy: string | null;
@@ -100,7 +128,8 @@ export function withThreadFields<T extends ThreadRow>(
 > {
   const roots = new Map<number, T>();
   for (const row of rows) if (row.parentId == null) roots.set(row.id, row);
-  const byId = new Map(pageBlocks(blocks).map((block) => [block.id, block]));
+  const byId = new Map(pageBlocks(blocksOfPage(page)).map((block) => [block.id, block]));
+  const stored = hasStoredBlocks(page);
   return rows.map((row) => {
     const thread = row.parentId == null ? row : (roots.get(row.parentId) ?? null);
     const { resolvedByUserId: _id, resolvedByName: _name, ...rest } = row;
@@ -114,7 +143,7 @@ export function withThreadFields<T extends ThreadRow>(
       resolvedBy: resolvedAt ? (thread?.resolvedByName ?? 'Unknown User') : null,
       blockExists:
         blockId !== null &&
-        anchorStillHolds(byId.get(blockId), blockId, thread?.blockExcerpt ?? null),
+        anchorStillHolds(byId.get(blockId), thread?.blockExcerpt ?? null, stored),
     };
   });
 }

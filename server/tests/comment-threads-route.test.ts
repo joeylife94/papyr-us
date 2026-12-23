@@ -295,6 +295,21 @@ describe.each([true, false])('block threads with ENFORCE_AUTH_WRITES=%s', (enfor
       expect((await list()).body[0]).toMatchObject({ blockExists: false });
     });
 
+    it('keeps a thread on a seeded block once the page has stored blocks and its text is edited', async () => {
+      rows = [base({ id: 7, blockId: `block_seed_${PAGE_ID}_1`, blockExcerpt: 'Beta line' })];
+      page = {
+        ...page,
+        blocks: [
+          { id: `block_seed_${PAGE_ID}_0`, type: 'paragraph', content: 'Alpha line' },
+          { id: `block_seed_${PAGE_ID}_1`, type: 'paragraph', content: 'Beta line, edited' },
+        ],
+      };
+      const list = () => request(app).get(`/api/pages/${PAGE_ID}/comments`).set(as(VIEWER));
+      expect((await list()).body[0]).toMatchObject({ blockExists: true });
+      page = { ...page, blocks: [page.blocks[0]] };
+      expect((await list()).body[0]).toMatchObject({ blockExists: false });
+    });
+
     it('lists the thread as anchored to an existing block', async () => {
       rows = [base({ id: 7, blockId: `block_seed_${PAGE_ID}_0`, blockExcerpt: 'Alpha line' })];
       const res = await request(app).get(`/api/pages/${PAGE_ID}/comments`).set(as(VIEWER));
