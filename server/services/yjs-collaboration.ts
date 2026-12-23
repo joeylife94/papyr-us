@@ -2,12 +2,15 @@ import * as Y from 'yjs';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { DBStorage } from '../storage.js';
 import logger from './logger.js';
-import { savePage, storagePageSaveStore } from './page-save.js';
+import { savePage, storagePageSaveStore, withoutSyncedCopies } from './page-save.js';
 import { blocksForPage } from '../../shared/block-markdown.js';
+import { normalizeBlockTree } from '../../shared/block-tree.js';
+import { jsonEqual } from '../../shared/json-equal.js';
 import { randomUUID } from 'node:crypto';
 import { readBlocks, seedBlocks, YJS_SCHEMA_VERSION } from '../../shared/yjs-blocks.js';
 import { verifyActiveAccessToken } from '../auth-tokens.js';
 import { config } from '../config.js';
+import type { Block } from '../../shared/schema.js';
 import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
 
 /**
@@ -222,6 +225,36 @@ type DocState = {
   metrics: DocMetrics;
 };
 
+/** What a document reads as, in the form a realtime save would write it. */
+function savedForm(blocks: Block[]) {
+  return normalizeBlockTree(withoutSyncedCopies(blocks));
+}
+
+/**
+ * A document holding the stored `state`, or null when it cannot stand in for `seeded`, the
+ * document just built from the page's blocks. It can only when both read as the same blocks: then
+ * nothing has changed the page since the state was stored (whoever writes blocks, they differ),
+ * or the change left the same blocks. A state holding a copy of a synced block's original is not
+ * taken: saves drop such copies, so it holds what the page does not.
+ */
+function restoreDoc(state: Buffer, seeded: Y.Doc): Y.Doc | null {
+  const ydoc = new Y.Doc();
+  try {
+    Y.applyUpdate(ydoc, state);
+    const held = readBlocks(ydoc);
+    if (
+      withoutSyncedCopies(held) === held &&
+      jsonEqual(savedForm(held), savedForm(readBlocks(seeded)))
+    ) {
+      return ydoc;
+    }
+  } catch {
+    // Bytes that do not decode are not a document
+  }
+  ydoc.destroy();
+  return null;
+}
+
 class PageNotFoundError extends Error {
   constructor(pageId: number) {
     super(`Page ${pageId} not found`);
@@ -230,6 +263,8 @@ class PageNotFoundError extends Error {
 
 export class YjsCollaborationManager {
   private docs = new Map<string, DocState>();
+  // Documents being created, so that two first joins at once share one document
+  private pending = new Map<string, Promise<DocState>>();
   private socketDocuments = new Map<string, string>();
   // Counts a socket's successful joins, so a re-check that started before a rejoin is dropped
   private joinSeq = new Map<string, number>();
@@ -256,8 +291,6 @@ export class YjsCollaborationManager {
   private async createDoc(documentId: string, pageId: number): Promise<DocState> {
     this.ensureCapacityFor(documentId);
 
-    const ydoc = new Y.Doc();
-
     // Load persisted state before attaching update listeners.
     const page = await this.storage.getWikiPage(pageId);
     if (!page) throw new PageNotFoundError(pageId);
@@ -265,8 +298,9 @@ export class YjsCollaborationManager {
     // Markdown content describes, seeded once per document so collaborators share the same blocks
     // instead of an empty array.
     const initialBlocks = blocksForPage(page);
+    const seeded = new Y.Doc();
     if (initialBlocks.length > 0) {
-      seedBlocks(ydoc, initialBlocks);
+      seedBlocks(seeded, initialBlocks);
       logger.info('Loaded Yjs document state from database', {
         documentId,
         pageId,
@@ -274,11 +308,15 @@ export class YjsCollaborationManager {
       });
     }
 
+    // The stored state of this page's document keeps its identity (content and epoch) while it
+    // still reads as the page does; otherwise the document starts over from the blocks.
+    const { ydoc, epoch } = await this.loadStoredDoc(pageId, seeded);
+
     const state: DocState = {
       documentId,
       pageId,
       ydoc,
-      epoch: randomUUID(),
+      epoch,
       clients: new Set(),
       lastAccessAt: Date.now(),
       dirty: false,
@@ -317,6 +355,62 @@ export class YjsCollaborationManager {
     return state;
   }
 
+  private async loadStoredDoc(
+    pageId: number,
+    seeded: Y.Doc
+  ): Promise<{ ydoc: Y.Doc; epoch: string }> {
+    try {
+      const row = await this.storage.getPageYjsState(pageId);
+      if (row) {
+        const restored =
+          row.state.byteLength <= this.cfg.maxUpdateBytes ? restoreDoc(row.state, seeded) : null;
+        if (restored) {
+          seeded.destroy();
+          return { ydoc: restored, epoch: row.epoch };
+        }
+        await this.storage.deletePageYjsState(pageId);
+      }
+    } catch (error) {
+      logger.warn('Could not read the stored Yjs state; starting from the page blocks', {
+        pageId,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+    return { ydoc: seeded, epoch: randomUUID() };
+  }
+
+  /**
+   * Stores a document's state and epoch for the next time it is created. Never fails the caller.
+   * A state over the realtime limit is not kept, and a row that could not be replaced is removed.
+   */
+  private async storeState(pageId: number, state: Uint8Array, epoch: string): Promise<void> {
+    try {
+      if (state.byteLength > this.cfg.maxUpdateBytes) {
+        await this.storage.deletePageYjsState(pageId);
+      } else {
+        await this.storage.savePageYjsState(pageId, Buffer.from(state), epoch);
+      }
+    } catch (error) {
+      logger.warn('Failed to store the Yjs state', {
+        pageId,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+      await this.dropState(pageId);
+    }
+  }
+
+  private async dropState(pageId: number): Promise<void> {
+    try {
+      await this.storage.deletePageYjsState(pageId);
+    } catch (error) {
+      // A row left behind is still only used while it reads as the page does
+      logger.warn('Failed to remove the stored Yjs state', {
+        pageId,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  }
+
   private ensureCapacityFor(incomingDocId: string): void {
     if (this.docs.size < this.cfg.maxDocs) return;
 
@@ -339,7 +433,12 @@ export class YjsCollaborationManager {
       existing.lastAccessAt = Date.now();
       return existing;
     }
-    return await this.createDoc(documentId, pageId);
+    let creating = this.pending.get(documentId);
+    if (!creating) {
+      creating = this.createDoc(documentId, pageId).finally(() => this.pending.delete(documentId));
+      this.pending.set(documentId, creating);
+    }
+    return await creating;
   }
 
   /** What a socket may do is tied to the document it joined: leaving one leaves no right behind. */
@@ -567,6 +666,8 @@ export class YjsCollaborationManager {
    * the pre-restore blocks back.
    */
   async reloadFromDatabase(pageId: number): Promise<number> {
+    // A document being created may have read the page as it was: wait for it, then reload it too
+    await this.pending.get(`page-${pageId}`)?.catch(() => undefined);
     const docs = Array.from(this.docs.values()).filter((d) => d.pageId === pageId);
     if (docs.length === 0) return 0;
     const page = await this.storage.getWikiPage(pageId);
@@ -580,6 +681,8 @@ export class YjsCollaborationManager {
       doc.epoch = randomUUID();
       this.namespace.to(doc.documentId).emit('yjs:epoch', { epoch: doc.epoch });
       doc.pageNotEditable = false;
+      // Stored at once, so that a restart right after keeps the new identity
+      await this.storeState(pageId, Y.encodeStateAsUpdate(doc.ydoc), doc.epoch);
       // Every connected client's edit right is decided again from the page as it now is (a client
       // that lost it while the page was in the trash gets it back if it still has the right), and
       // periodic snapshots run again while anyone is connected.
@@ -645,6 +748,9 @@ export class YjsCollaborationManager {
 
     try {
       const blocks = readBlocks(doc.ydoc);
+      // Taken with the blocks, before anything is awaited: the stored state is the one they read
+      const state = Y.encodeStateAsUpdate(doc.ydoc);
+      const { epoch } = doc;
 
       // Same pipeline as REST autosave (issue #103 E1): keeps `content` (reader, FTS, AI search)
       // in step with the blocks and groups saves into one version per editing session.
@@ -664,6 +770,9 @@ export class YjsCollaborationManager {
       doc.metrics.lastSaveAt = Date.now();
       doc.metrics.lastSaveReason = reason;
       doc.metrics.lastSaveDurationMs = Date.now() - startedAt;
+
+      // A reload during the save has already stored the document as it now is
+      if (doc.epoch === epoch) await this.storeState(doc.pageId, state, epoch);
 
       logger.info('Saved Yjs document snapshot to database', {
         documentId,
