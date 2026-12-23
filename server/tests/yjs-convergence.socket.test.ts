@@ -49,6 +49,7 @@ let baseUrl: string;
 let manager: typeof import('../services/yjs-collaboration.js').yjsManager;
 let page: Stored;
 let canEditPage = true;
+let trashed = false;
 // A second page the person may edit, a page they may not read, and a small room limit
 const OTHER_ID = 78;
 const OTHER_DOC = `page-${OTHER_ID}`;
@@ -60,10 +61,19 @@ const sockets: Socket[] = [];
 const sessions: YjsSession[] = [];
 
 const storage: any = {
+  getUserAccount: async (id: number) => ({ id, email: 'editor@example.com', isActive: true }),
   getWikiPage: async (id: number) =>
-    id === PAGE_ID ? page : id === OTHER_ID ? otherPage : id === HIDDEN_ID ? page : undefined,
+    id === PAGE_ID
+      ? trashed
+        ? undefined
+        : page
+      : id === OTHER_ID
+        ? otherPage
+        : id === HIDDEN_ID
+          ? page
+          : undefined,
   updateWikiPage: async (id: number, data: Partial<Stored>) => {
-    if (id !== PAGE_ID) return undefined;
+    if (id !== PAGE_ID || trashed) return undefined;
     page = { ...page, ...data, updatedAt: new Date() };
     return page;
   },
@@ -90,6 +100,8 @@ beforeAll(async () => {
   process.env.COLLAB_REQUIRE_AUTH = '1';
   process.env.COLLAB_SAVE_DEBOUNCE_MS = '60000';
   process.env.COLLAB_MAX_CLIENTS_PER_DOC = '3';
+  // Every test saves the same document when it unloads it
+  process.env.COLLAB_RATE_LIMIT_SAVES_PER_MIN = '1000';
   server = http.createServer();
   io = new SocketIOServer(server, { cors: { origin: false } });
   const mod = await import('../services/yjs-collaboration.js');
@@ -120,6 +132,7 @@ afterEach(async () => {
   await manager!.unloadDoc(DOC, 'ttl');
   await manager!.unloadDoc(OTHER_DOC, 'ttl');
   canEditPage = true;
+  trashed = false;
   legacyPermission = null;
 });
 
@@ -402,6 +415,74 @@ describe('a client that reconnects', () => {
       (list) => list.length === 1 && list[0] === 'r1'
     );
     expect(a.session.epoch).toBe(manager!.getDoc(DOC)!.epoch);
+  });
+});
+
+describe('a right to edit that is lost and comes back', () => {
+  it('after a trashed page is restored, everyone who had it open edits the restored page', async () => {
+    resetPage([block('b1', 'one')]);
+    const a = await join();
+    const b = await join();
+    trashed = true;
+    updateBlock(a.session.doc!, 'b1', { content: 'typed while trashed' });
+    a.socket.emit('yjs:save', { documentId: DOC, pageId: PAGE_ID });
+    for (const client of [a, b]) {
+      await waitFor(
+        () => client.errors.map((e) => e.code),
+        (codes) => codes.includes('PAGE_NOT_EDITABLE')
+      );
+      // The editor stops taking input that would be thrown away
+      expect(client.session.canEdit).toBe(false);
+    }
+    // One that was already on its way when the right went
+    insertBlock(a.session.doc!, 1, block('ghost', 'late') as any);
+    await waitFor(
+      () => a.errors.map((e) => e.code),
+      (codes) => codes.includes('EDIT_PERMISSION_REQUIRED')
+    );
+
+    trashed = false;
+    page = { ...page, blocks: [block('r1', 'restored')] };
+    await manager!.reloadFromDatabase(PAGE_ID);
+
+    for (const client of [a, b]) {
+      await waitFor(
+        () => client.session.canEdit && ids(client.blocks()).join() === 'r1',
+        (ready) => ready
+      );
+    }
+    updateBlock(a.session.doc!, 'r1', { content: 'restored, edited by a' });
+    for (const read of [serverBlocks, b.blocks]) {
+      await waitFor(
+        () => read()[0].content,
+        (text) => text === 'restored, edited by a'
+      );
+    }
+    expect(ids(serverBlocks())).toEqual(['r1']);
+    // What could not be kept is handed back
+    expect(a.offline.flatMap((change) => change.blocks.map((x) => x.id))).toContain('ghost');
+  });
+
+  it('follows a change of the person’s access to the page, both ways', async () => {
+    resetPage([block('b1', 'one')]);
+    const a = await join();
+    canEditPage = false;
+    await manager!.revalidateUserAccess(TEST_USER_ID);
+    await waitFor(
+      () => a.session.canEdit,
+      (canEdit) => !canEdit
+    );
+    canEditPage = true;
+    await manager!.revalidateUserAccess(TEST_USER_ID);
+    await waitFor(
+      () => a.session.canEdit,
+      (canEdit) => canEdit
+    );
+    updateBlock(a.session.doc!, 'b1', { content: 'two' });
+    await waitFor(
+      () => serverBlocks()[0].content,
+      (text) => text === 'two'
+    );
   });
 });
 

@@ -73,7 +73,7 @@ interface InitPayload {
 export class YjsSession {
   doc: Y.Doc | null = null;
   undoManager: Y.UndoManager | null = null;
-  /** False once the server refused an edit or revoked access. */
+  /** False while the server takes no edits from this person (`yjs:rights` brings it back). */
   canEdit = true;
   synced = false;
   epoch: string | null = null;
@@ -92,6 +92,7 @@ export class YjsSession {
     socket.on('disconnect', this.onDisconnect);
     socket.on('yjs:init', this.onInit);
     socket.on('yjs:epoch', this.onEpoch);
+    socket.on('yjs:rights', this.onRights);
     socket.on('yjs:update', this.onServerUpdate);
     socket.on('yjs:error', this.onServerError);
     // Already connected when the session starts: the event has passed
@@ -108,6 +109,7 @@ export class YjsSession {
     s.off('disconnect', this.onDisconnect);
     s.off('yjs:init', this.onInit);
     s.off('yjs:epoch', this.onEpoch);
+    s.off('yjs:rights', this.onRights);
     s.off('yjs:update', this.onServerUpdate);
     s.off('yjs:error', this.onServerError);
     this.detachDoc?.();
@@ -174,12 +176,16 @@ export class YjsSession {
     this.options.onLog?.('Connected to collaboration server');
     this.synced = false;
     this.status();
+    this.join();
+  };
+
+  private join() {
     this.socket.emit('yjs:join', {
       documentId: this.options.documentId,
       pageId: this.options.pageId,
       schema: YJS_SCHEMA_VERSION,
     });
-  };
+  }
 
   private onDisconnect = () => {
     this.options.onLog?.('Disconnected from collaboration server');
@@ -246,8 +252,26 @@ export class YjsSession {
 
   // The server replaced the document's contents (a version restore): same document, new epoch
   private onEpoch = (data: { epoch?: string }) => {
+    // Without the right to edit, this document may hold edits the server refused, so it is no
+    // replica of the new one: the old epoch is kept, and the join in `onRights` starts afresh.
+    if (!this.canEdit) return;
     if (this.synced && typeof data?.epoch === 'string') this.epoch = data.epoch;
   };
+
+  // The server decided this person's right to edit again (access changed, or the page came back
+  // from the trash).
+  private onRights = (data: { canEdit?: boolean }) => {
+    if (data?.canEdit === false) this.loseRight();
+    // Edits the server refused may be in this document, and what follows them would not apply
+    // there: joining again brings the two into step, or starts from the server's new document.
+    else if (data?.canEdit === true && !this.canEdit && this.socket.connected) this.join();
+  };
+
+  /** Stops editing; what the document holds now is what the server is known to have seen. */
+  private loseRight() {
+    if (this.canEdit && this.doc && this.synced) this.baseline = readBlocks(this.doc);
+    this.canEdit = false;
+  }
 
   private onServerUpdate = (data: { update: string }) => {
     // Until the server's state has arrived, that state includes this update
@@ -270,8 +294,12 @@ export class YjsSession {
   };
 
   private onServerError = (data: { message: string; code?: string }) => {
-    if (data.code === 'EDIT_PERMISSION_REQUIRED' || data.code === 'ACCESS_REVOKED') {
-      this.canEdit = false;
+    if (
+      data.code === 'EDIT_PERMISSION_REQUIRED' ||
+      data.code === 'ACCESS_REVOKED' ||
+      data.code === 'PAGE_NOT_EDITABLE'
+    ) {
+      this.loseRight();
     }
     this.options.onError?.(data.message, data.code);
   };

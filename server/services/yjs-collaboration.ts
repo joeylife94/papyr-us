@@ -497,8 +497,10 @@ export class YjsCollaborationManager {
 
     const canEdit = await this.storage.canEditPage(userId, parsed.pageId);
     if (!stillJoined()) return;
+    const changed = socket.data.canEdit !== canEdit;
     socket.data.userPermission = canEdit ? 'editor' : 'viewer';
     socket.data.canEdit = canEdit;
+    if (changed) socket.emit('yjs:rights', { canEdit });
   }
 
   /** Drops what is kept per socket once it has disconnected. */

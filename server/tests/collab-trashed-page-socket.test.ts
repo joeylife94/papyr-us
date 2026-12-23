@@ -20,6 +20,12 @@ import jwt from 'jsonwebtoken';
 import cookieParser from 'cookie-parser';
 import request from 'supertest';
 import * as Y from 'yjs';
+import {
+  YJS_SCHEMA_VERSION,
+  insertBlock,
+  readBlocks,
+  seedBlocks,
+} from '../../shared/yjs-blocks.js';
 
 const SECRET = 'collab-trashed-page-secret';
 const PAGE = 3;
@@ -41,6 +47,7 @@ const fakeStorage: any = {
   getUnreadNotificationCount: async () => 0,
   checkPagePermission: async () => true,
   getUserPagePermission: async () => 'editor',
+  canEditPage: async () => true,
   // As the database layer: a trashed page is not found, and updating it changes nothing
   getWikiPage: async (id: number) =>
     isTrashed(id)
@@ -142,14 +149,14 @@ const next = <T = any>(client: ClientSocket, event: string, ms = 8000): Promise<
 
 const yjsUpdate = (text: string): string => {
   const doc = new Y.Doc();
-  doc.getArray('blocks').push([{ id: text, type: 'paragraph', content: text, order: 0 }]);
+  seedBlocks(doc, [{ id: text, type: 'paragraph', content: text, order: 0 }]);
   return Buffer.from(Y.encodeStateAsUpdate(doc)).toString('base64');
 };
 
 async function joinYjs(id: number, pageId = PAGE): Promise<ClientSocket> {
   const client = await open('/yjs', id);
   const init = next(client, 'yjs:init');
-  client.emit('yjs:join', { documentId: `page-${pageId}`, pageId });
+  client.emit('yjs:join', { documentId: `page-${pageId}`, pageId, schema: YJS_SCHEMA_VERSION });
   await init;
   return client;
 }
@@ -299,12 +306,7 @@ describe('a page restored from the trash after a refused realtime save', () => {
 
     // The document was re-read from the database: what it held while trashed is gone
     const doc = yjsModule.yjsManager.getDoc(documentId);
-    expect(
-      doc.ydoc
-        .getArray('blocks')
-        .toArray()
-        .map((b: any) => b.id)
-    ).toEqual(['restored']);
+    expect(readBlocks(doc.ydoc).map((b) => b.id)).toEqual(['restored']);
     expect(doc.pageNotEditable).toBe(false);
     // Periodic snapshots run again
     expect(doc.snapshotTimer).toBeDefined();
@@ -428,7 +430,8 @@ describe('the pageNotEditable checks of the Yjs manager', () => {
     maxUpdateBytes: 1024 * 1024,
     requireAuth: true,
   };
-  const namespace: any = { sockets: new Map(), to: () => ({ emit: () => undefined }) };
+  const room = { emit: () => undefined, except: () => room };
+  const namespace: any = { sockets: new Map(), to: () => room };
 
   it('a document that found its page not editable is not marked dirty and is not saved', async () => {
     const manager = new yjsModule.YjsCollaborationManager(namespace, fakeStorage, cfg);
@@ -451,7 +454,7 @@ describe('the pageNotEditable checks of the Yjs manager', () => {
     const manager = new yjsModule.YjsCollaborationManager(namespace, fakeStorage, cfg);
     const doc = await manager.getOrCreate('page-8', 8);
     updateWikiPage.mockClear();
-    doc.ydoc.getArray('blocks').push([block('edited')]);
+    insertBlock(doc.ydoc, 0, block('edited') as any);
     expect(doc.dirty).toBe(true);
     expect(await manager.saveDoc('page-8', 'manual')).toBe('saved');
     expect(updateWikiPage).toHaveBeenCalledTimes(1);

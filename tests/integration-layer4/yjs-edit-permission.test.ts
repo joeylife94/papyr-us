@@ -249,7 +249,8 @@ const EDITORS: Record<string, Who[]> = {
   'team-a-rows': ['author', 'grantee', 'manager', 'stranger'],
   'team-a-bare': ['manager'],
   'team-a-team-grant': ['author', 'grantee', 'commenter', 'teamEditor', 'manager', 'member'],
-  'public-editor': [...WHO],
+  // a public grant carries viewer or commenter at most: a stored public editor edits nothing
+  'public-editor': [],
   'public-viewer': ['grantee'],
   'acme-open': ['cross'],
   'acme-rows': [],
@@ -271,8 +272,6 @@ const CHANGED_ON_YJS: Array<[string, Who, 'granted' | 'denied']> = [
   ['team-a-rows', 'author', 'granted'],
   // a grant to a team other than the page's own team
   ['team-a-rows', 'stranger', 'granted'],
-  // a public editor grant, for signed-in people of any organization and for signed-out callers
-  ...WHO.map((w): [string, Who, 'granted'] => ['public-editor', w, 'granted']),
   // a legacy open page of the person's own (second) organization
   ['acme-open', 'cross', 'granted'],
 ];

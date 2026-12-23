@@ -90,6 +90,9 @@ beforeEach(() => {
   storage.updateWikiPage.mockImplementation(async (id: number, data: any) =>
     id === LIVE ? { ...livePage, ...data } : undefined
   );
+  storage.mergePageTags.mockImplementation(async (id: number, change: any) =>
+    id === LIVE ? { ...livePage, tags: change.add } : undefined
+  );
   storage.getUserTeamIds.mockResolvedValue([]);
 });
 
@@ -141,8 +144,9 @@ describe.each([true, false])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
       .send({ pageIds: [TRASHED, LIVE], addTags: ['x'] });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ updated: 1 });
-    expect(storage.updateWikiPage).toHaveBeenCalledTimes(1);
-    expect(storage.updateWikiPage).toHaveBeenCalledWith(LIVE, { tags: ['x'] });
+    // The merge is one statement that finds live pages only (page-save-revision, Layer 4)
+    expect(storage.mergePageTags).toHaveBeenCalledWith(LIVE, { add: ['x'], remove: undefined });
+    expect(storage.updateWikiPage).not.toHaveBeenCalled();
   });
 
   it('a live page is saved as before', async () => {

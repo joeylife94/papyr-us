@@ -268,6 +268,23 @@ describe('restoring a version (real Postgres)', () => {
     expect((await storage.getWikiPage(id)).content).toBe('old text');
   });
 
+  it('makes the nesting of an old version consistent, and its content follows the blocks', async () => {
+    const { id, versionId } = await pageWithVersion('restore-nesting');
+    const stored = [
+      { id: 'a', type: 'bulleted_list', content: 'a', properties: {}, order: 0, indent: 5 },
+      { id: 'b', type: 'bulleted_list', content: 'b', properties: {}, order: 1, indent: 5 },
+    ];
+    await admin.query(
+      `UPDATE ${SCHEMA}.page_versions SET blocks = $2, content = 'stale' WHERE id = $1`,
+      [versionId, JSON.stringify(stored)]
+    );
+    await storage.restorePageVersion(id, versionId);
+    const page = await storage.getWikiPage(id);
+    expect(page.blocks[0]).not.toHaveProperty('indent');
+    expect(page.blocks[1]).toMatchObject({ indent: 1, parentId: 'a' });
+    expect(page.content).toBe('- a\n  - b');
+  });
+
   it('a save that lands while the restore waits is what "Before restore" keeps, not lost', async () => {
     const { id, versionId } = await pageWithVersion('restore-race');
     const holder = await admin.connect();
@@ -362,13 +379,30 @@ describe('a trashed page (real Postgres)', () => {
     }
   );
 
-  it('is written by a save without a base as it always was', async () => {
-    const { id } = await trashedPage('trashed-no-base');
-    await pipeline.savePage(store, id, { blocks: blocks('written') }, 'autosave');
+  it('is not changed by a version restore that reaches it after the route checked it', async () => {
+    const { id } = await trashedPage('trashed-restore');
+    const { rows: version } = await admin.query(
+      `INSERT INTO ${SCHEMA}.page_versions (page_id, title, content, blocks, author, version_number)
+       VALUES ($1, 'Old', 'old', '[]', 'a', 1) RETURNING id`,
+      [id]
+    );
+    expect(await storage.restorePageVersion(id, version[0].id)).toEqual({ missing: 'page' });
     const { rows } = await admin.query(`SELECT content FROM ${SCHEMA}.wiki_pages WHERE id = $1`, [
       id,
     ]);
-    expect(rows[0].content).toBe('written');
+    expect(rows[0].content).toBe('original');
+    expect(await versions(id)).toHaveLength(1);
+  });
+
+  it('is not written by a save without a base either', async () => {
+    const { id } = await trashedPage('trashed-no-base');
+    const result = await pipeline.savePage(store, id, { blocks: blocks('written') }, 'autosave');
+    expect(result).toBeUndefined();
+    const { rows } = await admin.query(`SELECT content FROM ${SCHEMA}.wiki_pages WHERE id = $1`, [
+      id,
+    ]);
+    expect(rows[0].content).toBe('original');
+    expect(await versions(id)).toEqual([]);
   });
 });
 
