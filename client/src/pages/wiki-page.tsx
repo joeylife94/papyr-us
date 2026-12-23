@@ -655,20 +655,30 @@ function EditablePageBody({
   const sharedRef = useRef(shared);
   sharedRef.current = shared;
 
-  const { status, queue, handOver, flush, flushSaved, reset, conflict, loadLatest, keepMine } =
-    usePageAutosave(page.id, {
-      // Saves name the revision this editor loaded (WP1); while the collaboration server saves
-      // the body, a client's base would always be stale.
-      page,
-      guarded: !shared,
-      adopt: adoptFields,
-      // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
-      writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
-      onSaved: () => {
-        // Lists and the sidebar show titles, icons and folders; refresh them quietly.
-        void invalidatePageLists(queryClient);
-      },
-    });
+  const {
+    status,
+    queue,
+    handOver,
+    sentBlocks,
+    flush,
+    flushSaved,
+    reset,
+    conflict,
+    loadLatest,
+    keepMine,
+  } = usePageAutosave(page.id, {
+    // Saves name the revision this editor loaded (WP1); while the collaboration server saves
+    // the body, a client's base would always be stale.
+    page,
+    guarded: !shared,
+    adopt: adoptFields,
+    // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
+    writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
+    onSaved: () => {
+      // Lists and the sidebar show titles, icons and folders; refresh them quietly.
+      void invalidatePageLists(queryClient);
+    },
+  });
 
   // The epoch this render's callbacks belong to.
   const emitterEpoch = bodyEpoch;
@@ -732,10 +742,12 @@ function EditablePageBody({
   }, [flush]);
 
   // Edits the shared document has not handed to the server are only in this tab
-  const unsavedHere = shared?.state === 'error';
+  const unsavedHere = shared !== null && shared.state !== 'idle' && shared.state !== 'saved';
   useEffect(() => {
     if (!unsavedHere) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (sharedRef.current?.hasUnsent()) event.preventDefault();
+    };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [unsavedHere]);
@@ -819,6 +831,8 @@ function EditablePageBody({
             handOver('blocks', saving !== null);
             setShared(saving);
           }}
+          onSharedGivenUp={() => queue({ blocks: blocksRef.current })}
+          ownSaves={sentBlocks}
           onChange={(next, inSharedDocument) => {
             if (emitterEpoch !== bodyEpochRef.current) return;
             if (jsonEqual(next, blocksRef.current)) return;

@@ -168,7 +168,7 @@ test('with the shared document open, the body has one way to the page', async ({
   cut.splice(0).forEach((close) => close());
   await expect(page.getByText('Yjs 연결 끊김')).toBeVisible({ timeout: 40_000 });
   await block(1).fill('two, offline');
-  await expect(status).toHaveText('연결 끊김 · 다시 연결되면 저장됩니다');
+  await expect(status).toHaveText('저장되지 않음 · 서버에 연결되면 저장됩니다');
   offline = false;
   await context.setOffline(false);
   await expect(status).toHaveText('저장됨', { timeout: 30_000 });
@@ -178,6 +178,17 @@ test('with the shared document open, the body has one way to the page', async ({
   await page.getByTestId('page-title').fill('One writer, renamed');
   await expect.poll(() => autosaved.length, { timeout: 15_000 }).toBeGreaterThan(0);
   expect(autosaved.flat()).not.toContain('blocks');
+
+  // Leaving the page inside the app while the realtime connection is down loses nothing
+  offline = true;
+  cut.splice(0).forEach((close) => close());
+  await expect(page.getByText('Yjs 연결 끊김')).toBeVisible();
+  await block(1).fill('two, left behind');
+  await expect(status).toHaveText('저장되지 않음 · 서버에 연결되면 저장됩니다');
+  await page.getByRole('link', { name: '문서', exact: true }).first().click();
+  await expect(page.getByTestId('page-title')).toHaveCount(0);
+  offline = false;
+  await expect.poll(stored, { timeout: 30_000 }).toBe('one, typed\n\ntwo, left behind');
   await context.close();
   await api.dispose();
 });

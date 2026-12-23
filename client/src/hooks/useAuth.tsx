@@ -1,3 +1,4 @@
+import { discardUnsentEdits } from '@/lib/unsent-edits';
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { clearAllRecent } from '@/lib/recent-pages';
@@ -27,6 +28,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Signing out does not reload the page, and cached queries never go stale on their own
     // (staleTime: Infinity), so drop everything the previous account fetched.
     queryClient.clear();
+    discardUnsentEdits();
     // The recent-pages lists of this browser go with the session
     try {
       clearAllRecent(window.localStorage);
@@ -107,6 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // A different account may have been signed in before (e.g. its session expired without a
       // logout): nothing it fetched may carry over to this one.
       queryClient.clear();
+      discardUnsentEdits();
       await fetchUser();
     } else {
       // The status lets the login page tell a deactivated account (403) from wrong credentials.

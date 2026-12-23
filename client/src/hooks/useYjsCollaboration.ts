@@ -17,6 +17,7 @@ import {
   type SaveState,
   type SessionOptions,
 } from '@/lib/yjs-session';
+import { leaveSession } from '@/lib/unsent-edits';
 import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
 import type { SubtreeMove } from '@/lib/block-order';
 import { normalizeBlockTree } from '@shared/block-tree';
@@ -52,6 +53,8 @@ interface YjsCollaborationState {
   isSynced: boolean;
   /** A shared document exists in this browser (it stays after a disconnect, edits go to it). */
   hasDocument: boolean;
+  /** The document can no longer be shared: the page editor saves the body from here on. */
+  gaveUp: boolean;
   /** Where this browser's edits are (see YjsSession). */
   saveState: SaveState;
   users: User[];
@@ -105,6 +108,7 @@ export function useYjsCollaboration({
     userCount: 0,
     isSynced: false,
     hasDocument: false,
+    gaveUp: false,
     saveState: 'idle',
     users: [],
   });
@@ -153,6 +157,7 @@ export function useYjsCollaboration({
               userCount: 0,
               isSynced: false,
               hasDocument: false,
+              gaveUp: false,
               saveState: 'idle',
               users: [],
             }
@@ -211,6 +216,7 @@ export function useYjsCollaboration({
     });
     socketRef.current = socket;
 
+    let shownDocument = false;
     const session = new YjsSession(socket, {
       documentId,
       pageId,
@@ -224,14 +230,22 @@ export function useYjsCollaboration({
         if (origin === 'local') callbacksRef.current.onBlocksChange(blocks);
         else flushSync(() => callbacksRef.current.onBlocksChange(blocks));
       },
-      onStatus: ({ connected, synced, hasDocument, userCount }) => {
-        setState((prev) => ({
-          ...prev,
-          isConnected: connected,
-          isSynced: synced,
-          hasDocument,
-          userCount: userCount ?? prev.userCount,
-        }));
+      onStatus: ({ connected, synced, hasDocument, gaveUp, userCount }) => {
+        const show = () =>
+          setState((prev) => ({
+            ...prev,
+            isConnected: connected,
+            isSynced: synced,
+            hasDocument,
+            gaveUp,
+            userCount: userCount ?? prev.userCount,
+          }));
+        // Who saves the body changes with `hasDocument`: rendered at once, so that no keystroke
+        // falls between the two. (Not in the effect that starts the session: React is rendering.)
+        if (hasDocument !== shownDocument) {
+          shownDocument = hasDocument;
+          flushSync(show);
+        } else show();
         if (userCount !== undefined) callbacksRef.current.onUserCountChange?.(userCount);
       },
       onOfflineChanges: (changes) => callbacksRef.current.onOfflineChanges?.(changes),
@@ -293,10 +307,10 @@ export function useYjsCollaboration({
       document.removeEventListener('beforeinput', onBeforeInput, true);
       document.removeEventListener('keydown', onKeyDown);
       stopWatchingComposition();
-      session.destroy();
+      // Edits the server does not have yet are still sent after the page is gone
+      leaveSession(session, socket, pageId);
       if (sessionRef.current === session) sessionRef.current = null;
       if (socketRef.current === socket) socketRef.current = null;
-      socket.disconnect();
       setState((prev) => ({ ...prev, hasDocument: false, isSynced: false, isConnected: false }));
     };
   }, [enabled, pageId, documentId]);
@@ -365,8 +379,11 @@ export function useYjsCollaboration({
     []
   );
 
+  const hasUnsent = useCallback(() => sessionRef.current?.hasUnsent ?? false, []);
+
   return {
     ...state,
+    hasUnsent,
     insertBlock,
     updateBlock,
     deleteBlock,

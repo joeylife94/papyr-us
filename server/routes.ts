@@ -1474,6 +1474,10 @@ export async function registerRoutes(
         if (!(await storage.getPageVersion(pageId, versionId))) {
           return res.status(404).json({ error: 'Version not found' });
         }
+        const { reloadCollaborativeDocs, saveCollaborativeDocs } = await import(
+          './services/yjs-collaboration.js'
+        );
+        await saveCollaborativeDocs(pageId);
         await closeSessionForRestore(pageId);
         const restored = await storage.restorePageVersion(pageId, versionId);
         if ('missing' in restored) {
@@ -1485,7 +1489,6 @@ export async function registerRoutes(
 
         // Editors with the page open get the restored blocks, and their next save cannot write
         // the pre-restore blocks back.
-        const { reloadCollaborativeDocs } = await import('./services/yjs-collaboration.js');
         await reloadCollaborativeDocs(pageId);
 
         res.json(restoredPage);

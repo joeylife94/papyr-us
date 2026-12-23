@@ -32,7 +32,7 @@ import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page
  * - Safety guards: rate limiting + max clients/doc + strong validation
  */
 type PermissionLevel = 'owner' | 'editor' | 'commenter' | 'viewer';
-type SaveReason = 'debounce' | 'interval' | 'manual' | 'ttl' | 'eviction' | 'shutdown';
+type SaveReason = 'debounce' | 'interval' | 'manual' | 'ttl' | 'eviction' | 'restore' | 'shutdown';
 
 export type CollabConfig = {
   saveDebounceMs: number;
@@ -867,6 +867,7 @@ export class YjsCollaborationManager {
     // The last chance to save is not limited.
     if (
       reason !== 'shutdown' &&
+      reason !== 'restore' &&
       !this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)
     ) {
       logger.warn('Throttled Yjs save (rate limit)', { documentId, reason });
@@ -969,6 +970,12 @@ export class YjsCollaborationManager {
     });
   }
 
+  /** Saves what the page's documents hold and the page does not. */
+  async saveNow(pageId: number, reason: SaveReason): Promise<void> {
+    const docs = Array.from(this.docs.values()).filter((d) => d.pageId === pageId && d.dirty);
+    await Promise.all(docs.map((doc) => this.saveDoc(doc.documentId, reason)));
+  }
+
   /** Before the process ends: takes no more edits and saves every document that has some. */
   async close(): Promise<void> {
     // The connections are closed, not the sockets: a browser told to disconnect by the server
@@ -978,7 +985,7 @@ export class YjsCollaborationManager {
     for (const connection of Object.values<any>(connections)) connection.close();
     await Promise.all(
       Array.from(this.docs.values())
-        .filter((doc) => doc.dirty)
+        .filter((doc) => doc.dirty || doc.saving)
         .map((doc) => this.saveDoc(doc.documentId, 'shutdown'))
     );
   }
@@ -986,6 +993,14 @@ export class YjsCollaborationManager {
 
 // Exposed for diagnostics/testing
 let yjsManager: YjsCollaborationManager | null = null;
+
+/**
+ * Before a version is restored: what people typed last is saved first, so that the restore keeps it
+ * in the page's history. Does nothing when realtime is off.
+ */
+export async function saveCollaborativeDocs(pageId: number): Promise<void> {
+  await yjsManager?.saveNow(pageId, 'restore');
+}
 
 /** Before the process ends (see YjsCollaborationManager.close). Does nothing when realtime is off. */
 export async function closeCollaborativeDocs(): Promise<void> {
@@ -1154,6 +1169,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           userCount: yjsManager!.getUserCount(documentId),
           edits: docState.edits,
           stored: docState.storedEdits,
+          maxUpdateBytes: cfg.maxUpdateBytes,
           permission: joinResult.permission,
           canEdit: joinResult.canEdit,
         });
@@ -1204,6 +1220,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
             message: 'Not joined to this document',
             code: 'NOT_JOINED',
           });
+          answer({ taken: false });
           return;
         }
 
@@ -1227,6 +1244,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
         const doc = yjsManager!.getDoc(documentId);
         if (!doc) {
           socket.emit('yjs:error', { message: 'Document not loaded', code: 'DOC_NOT_LOADED' });
+          answer({ taken: false });
           return;
         }
 
@@ -1264,6 +1282,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
         logger.error('Error applying Yjs update:', {
           error: error instanceof Error ? error.message : 'Unknown error',
         });
+        answer({ taken: false });
       }
     });
 

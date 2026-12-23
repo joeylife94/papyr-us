@@ -615,6 +615,14 @@ async function revalidateCollabSocket(
   data.canEdit = userPermission === 'owner' || userPermission === 'editor';
 }
 
+/**
+ * What a connection must let through so that a realtime update of `maxPayloadBytes` arrives: it
+ * travels as base64 in a JSON message. A larger message closes the connection.
+ */
+export function socketBufferSize(maxPayloadBytes: number): number {
+  return Math.ceil((maxPayloadBytes * 4) / 3) + 1024;
+}
+
 export async function setupSocketIO(
   server: HTTPServer,
   storage: DBStorage,
@@ -641,7 +649,7 @@ export async function setupSocketIO(
 
   const io = new SocketIOServer(server, {
     cors: socketCorsOpts,
-    maxHttpBufferSize: legacyCfg.maxPayloadBytes,
+    maxHttpBufferSize: socketBufferSize(legacyCfg.maxPayloadBytes),
   });
 
   // Setup Redis adapter for horizontal scaling (if Redis is configured)

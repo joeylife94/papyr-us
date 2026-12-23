@@ -13,6 +13,7 @@ import { io as connect, type Socket } from 'socket.io-client';
 import jwt from 'jsonwebtoken';
 import { YjsSession, type SaveState } from '../../client/src/lib/yjs-session.js';
 import { insertBlock, readBlocks, updateBlock } from '../../shared/yjs-blocks.js';
+import { socketBufferSize } from '../services/socket.js';
 import type { Block } from '../../shared/schema.js';
 import type { YjsCollaborationManager } from '../services/yjs-collaboration.js';
 
@@ -20,12 +21,15 @@ const PAGE_ID = 71;
 const DOC = `page-${PAGE_ID}`;
 const SECRET = 'yjs-single-writer-secret';
 const DEBOUNCE_MS = 500;
+const MAX_BYTES = 16 * 1024;
 
 const block = (id: string, content: string, order = 0): Block =>
   ({ id, type: 'paragraph', content, properties: {}, order, children: [] }) as unknown as Block;
 
 let page: any;
 let failing = false;
+let joinFailures = 0;
+let mayEdit = true;
 let writes = 0;
 let states = new Map<number, { state: Buffer; epoch: string }>();
 const storage: any = {
@@ -38,8 +42,14 @@ const storage: any = {
     return page;
   },
   createPageVersion: async () => undefined,
-  checkPagePermission: async () => true,
-  canEditPage: async () => true,
+  checkPagePermission: async () => {
+    if (joinFailures > 0) {
+      joinFailures -= 1;
+      throw new Error('database is starting');
+    }
+    return true;
+  },
+  canEditPage: async () => mayEdit,
   getPageYjsState: async (id: number) => states.get(id),
   savePageYjsState: async (id: number, state: Buffer, epoch: string) =>
     void states.set(id, { state, epoch }),
@@ -57,7 +67,7 @@ const until = (check: () => unknown, timeout = 5000) =>
   vi.waitFor(() => expect(check()).toBeTruthy(), { timeout, interval: 20 });
 const stored = () => page.blocks.map((b: Block) => b.content);
 
-function browser(early?: () => { from: Block[]; to: Block[] }) {
+function browser(early?: () => { from: Block[]; to: Block[]; own?: Block[][] }) {
   const token = jwt.sign({ id: 5, email: 'e@example.com' }, SECRET, { expiresIn: '1h' });
   const socket = connect(`${url}/yjs`, {
     transports: ['websocket'],
@@ -81,6 +91,20 @@ function browser(early?: () => { from: Block[]; to: Block[] }) {
 const type = (session: YjsSession, content: string, id = 'b1') =>
   updateBlock(session.doc!, id, { content });
 
+/** Every browser loses its connection; it comes back by itself. */
+const cutConnections = () => {
+  for (const connection of Object.values<any>((io as any).engine.clients)) connection.close();
+};
+/** The process dies: the document is gone with whatever was not saved. */
+const crash = () => {
+  const doc: any = manager.getDoc(DOC)!;
+  clearTimeout(doc.debounceTimer);
+  clearInterval(doc.snapshotTimer);
+  doc.dirty = false;
+  (manager as any).docs.delete(DOC);
+  cutConnections();
+};
+
 beforeAll(async () => {
   Object.assign(process.env, {
     JWT_SECRET: SECRET,
@@ -89,10 +113,10 @@ beforeAll(async () => {
     COLLAB_SAVE_MAX_WAIT_MS: '1000',
     COLLAB_SAVE_RETRY_MS: '200',
     COLLAB_RATE_LIMIT_SAVES_PER_MIN: '1000',
-    COLLAB_MAX_PAYLOAD_BYTES: String(16 * 1024),
+    COLLAB_MAX_PAYLOAD_BYTES: String(MAX_BYTES),
   });
   server = http.createServer();
-  io = new SocketIOServer(server);
+  io = new SocketIOServer(server, { maxHttpBufferSize: socketBufferSize(MAX_BYTES) });
   mod = await import('../services/yjs-collaboration.js');
   mod.setupYjsCollaboration(io, storage);
   manager = mod.yjsManager!;
@@ -110,6 +134,8 @@ beforeEach(() => {
     deletedAt: null,
   };
   failing = false;
+  joinFailures = 0;
+  mayEdit = true;
   writes = 0;
   states = new Map();
 });
@@ -183,18 +209,22 @@ describe('what the person is told about their edits', () => {
 });
 
 describe('an update the server does not take', () => {
-  it('is handed back when it is too large, and editing goes on', async () => {
-    const a = browser();
-    await a.ready();
-    const huge = 'x'.repeat(40 * 1024);
-    type(a.session, huge);
-    await until(() => a.lost.length > 0);
-    expect(a.lost).toEqual([huge]);
-    expect(readBlocks(a.session.doc!)[0].content).toBe('one');
-    type(a.session, 'small');
-    await until(() => a.session.saveState === 'saved');
-    expect(stored()).toEqual(['small', 'two']);
-  });
+  // Over what the server takes, and over what the connection itself lets through
+  it.each([MAX_BYTES + 100, 40 * 1024])(
+    'is handed back at %i bytes, and editing goes on',
+    async (size) => {
+      const a = browser();
+      await a.ready();
+      const huge = 'x'.repeat(size);
+      type(a.session, huge);
+      await until(() => a.lost.length > 0);
+      expect(a.lost).toEqual([huge]);
+      expect(readBlocks(a.session.doc!)[0].content).toBe('one');
+      type(a.session, 'small');
+      await until(() => a.session.saveState === 'saved');
+      expect(stored()).toEqual(['small', 'two']);
+    }
+  );
 });
 
 describe('a save the server owes', () => {
@@ -321,5 +351,146 @@ describe('edits made before the shared document arrived', () => {
     await until(() => a.session.saveState === 'saved');
     expect(stored()).toEqual(['theirs', 'two, mine', 'also theirs']);
     expect(a.lost).toEqual(['mine']);
+  });
+
+  it('are ours to go on from where our own autosave had stored part of them', async () => {
+    const partly = [block('b1', 'one hel'), block('b2', 'two', 1)];
+    page.blocks = partly;
+    const to = [block('b1', 'one hello'), block('b2', 'two', 1)];
+    const a = browser(() => ({ from, to, own: [partly] }));
+    await until(() => a.session.saveState === 'saved');
+    expect(stored()).toEqual(['one hello', 'two']);
+    expect(a.lost).toEqual([]);
+  });
+
+  it('take back what our own autosave had stored when the person undid it', async () => {
+    const partly = [block('b1', 'one, no'), block('b2', 'two', 1)];
+    page.blocks = partly;
+    const a = browser(() => ({ from, to: from, own: [partly] }));
+    await until(() => a.session.saveState === 'saved');
+    expect(stored()).toEqual(['one', 'two']);
+  });
+
+  it('are merged when they are only a new order', async () => {
+    const a = browser(() => ({ from, to: [block('b2', 'two'), block('b1', 'one', 1)] }));
+    await until(() => a.session.saveState === 'saved');
+    expect(stored()).toEqual(['two', 'one']);
+  });
+
+  it('are handed back when the person may no longer edit', async () => {
+    mayEdit = false;
+    const a = browser(() => ({ from, to: [block('b1', 'one early'), block('b2', 'two', 1)] }));
+    await a.ready();
+    expect(a.lost).toEqual(['one early']);
+  });
+});
+
+describe('edits the page never got', () => {
+  it('are handed back when the server comes back with another document', async () => {
+    const a = browser();
+    await a.ready();
+    type(a.session, 'taken, not stored');
+    await until(() => manager.getDoc(DOC)!.edits === 1);
+    crash();
+    states.clear(); // nothing to continue the document from: a new epoch
+    await until(() => !a.session.synced);
+    await a.ready();
+    expect(a.lost).toEqual(['taken, not stored']);
+  });
+
+  it('are not handed back when the page has them after all', async () => {
+    const a = browser();
+    await a.ready();
+    type(a.session, 'stored in time');
+    await until(() => manager.getDoc(DOC)!.edits === 1);
+    cutConnections();
+    await until(() => !a.session.synced);
+    await until(() => stored()[0] === 'stored in time');
+    await manager.unloadDoc(DOC, 'ttl');
+    states.clear();
+    await a.ready();
+    expect(a.lost).toEqual([]);
+  });
+
+  it('do not read as saved while one before them was dropped', async () => {
+    const a = browser();
+    await a.ready();
+    const cfg = (manager as any).cfg;
+    const limit = cfg.rateLimitUpdatesPerSec;
+    cfg.rateLimitUpdatesPerSec = 1;
+    type(a.session, 'taken');
+    type(a.session, 'dropped');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    cfg.rateLimitUpdatesPerSec = limit;
+    type(a.session, 'dropped, more');
+    expect(await a.session.flushSaved()).toBe(false);
+    expect(a.session.saveState).toBe('saving');
+    await until(() => a.session.saveState === 'saved');
+    expect(stored()).toEqual(['dropped, more', 'two']);
+  });
+
+  it('are saved after a join that failed once', async () => {
+    const a = browser();
+    await a.ready();
+    joinFailures = 1;
+    cutConnections();
+    await until(() => !a.session.synced);
+    type(a.session, 'typed meanwhile');
+    await until(() => a.session.saveState === 'saved');
+    expect(stored()).toEqual(['typed meanwhile', 'two']);
+  });
+
+  it('reach the page after the person left it', async () => {
+    const a = browser();
+    await a.ready();
+    joinFailures = 1;
+    cutConnections();
+    await until(() => !a.session.synced);
+    type(a.session, 'left while offline');
+    let done = false;
+    a.session.leave({ onHandBack: () => {}, onDone: () => (done = true) });
+    expect(done).toBe(false);
+    await until(() => done);
+    a.socket.disconnect();
+    await until(() => stored()[0] === 'left while offline');
+  });
+
+  it('are handed back at once when the person leaves with edits that were refused', async () => {
+    const a = browser();
+    await a.ready();
+    (a.session as any).onServerError({ message: 'no', code: 'EDIT_PERMISSION_REQUIRED' });
+    type(a.session, 'refused');
+    (a.session as any).onServerError({ message: 'no', code: 'EDIT_PERMISSION_REQUIRED' });
+    expect(a.session.saveState).toBe('refused');
+    const back: string[] = [];
+    let done = false;
+    a.session.leave({
+      onHandBack: (changes) => back.push(...changes.blocks.map((b) => b.text)),
+      onDone: () => (done = true),
+    });
+    expect(done).toBe(true);
+    expect(back).toEqual(['refused']);
+  });
+
+  it('go back to the page editor when the document no longer fits', async () => {
+    const a = browser();
+    await a.ready();
+    for (const id of ['g1', 'g2', 'g3'])
+      insertBlock(a.session.doc!, 9, block(id, 'y'.repeat(6000)));
+    await until(() => a.session.saveState === 'saved');
+    cutConnections();
+    await until(() => !a.session.synced);
+    type(a.session, 'after');
+    await until(() => a.session.gaveUp);
+    expect(a.session.hasDocument).toBe(false);
+  });
+
+  it('are stored before a version is restored over them', async () => {
+    const a = browser();
+    await a.ready();
+    type(a.session, 'before the restore');
+    await until(() => manager.getDoc(DOC)!.edits === 1);
+    await mod.saveCollaborativeDocs(PAGE_ID);
+    expect(stored()).toEqual(['before the restore', 'two']);
   });
 });

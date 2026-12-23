@@ -8,6 +8,7 @@ import React, {
   useRef,
 } from 'react';
 import type { SaveState } from '@/lib/yjs-session';
+import { takeHandedBack } from '@/lib/unsent-edits';
 import { Block, BlockType, blockTypes } from '@shared/schema';
 import { HeadingBlock } from './heading-block';
 import { ParagraphBlock } from './paragraph-block';
@@ -90,6 +91,8 @@ export interface SharedSaving {
   state: SaveState;
   /** Stores the page now; false when it does not hold everything typed so far. */
   flush: () => Promise<boolean>;
+  /** Whether edits exist only in this tab. */
+  hasUnsent: () => boolean;
 }
 
 interface BlockEditorProps {
@@ -98,6 +101,10 @@ interface BlockEditorProps {
   onChange: (blocks: Block[], shared?: boolean) => void;
   /** Called when the shared document takes over saving the body, and as its state changes. */
   onSharedSaving?: (saving: SharedSaving | null) => void;
+  /** The shared document had to be given up: the blocks as shown are the page editor's to save. */
+  onSharedGivenUp?: () => void;
+  /** The bodies the page's own autosave sent last. */
+  ownSaves?: () => Block[][];
   teamName?: string;
   pageId?: number;
   /** AI actions are allowed on this page (default true: a page being created is the caller's own). */
@@ -135,6 +142,8 @@ export function BlockEditor({
   blocks: blocksProp,
   onChange,
   onSharedSaving,
+  onSharedGivenUp,
+  ownSaves,
   teamName,
   pageId,
   aiOfferedOnPage = true,
@@ -263,7 +272,9 @@ export function BlockEditor({
   const collaborationEnabled = flags.FEATURE_COLLABORATION && !!pageId && !!userId && !!userName;
 
   // Edits that were made offline and could not be applied to a rebuilt shared document
-  const [offlineChanges, setOfflineChanges] = useState<OfflineChanges | null>(null);
+  const [offlineChanges, setOfflineChanges] = useState<OfflineChanges | null>(() =>
+    pageId ? takeHandedBack(pageId) : null
+  );
 
   // The blocks this editor opened with: what differs when the shared document arrives was typed
   // before it, and is merged into it
@@ -276,7 +287,7 @@ export function BlockEditor({
     userName,
     enabled: collaborationEnabled && useYjs,
     onBlocksChange: (next) => onChange(next, true),
-    earlyEdits: () => ({ from: openedWith.current, to: blocks }),
+    earlyEdits: () => ({ from: openedWith.current, to: blocks, own: ownSaves?.() }),
     onUsersChange: (users) => {
       console.log('[Yjs] Users changed:', users);
     },
@@ -293,12 +304,19 @@ export function BlockEditor({
   // rebuilt the document meanwhile. Before the first sync there is nothing to merge into.
   const sharedDoc = useYjs && yjsCollaboration.hasDocument;
 
-  const { saveState, flushSaved } = yjsCollaboration;
+  const { saveState, flushSaved, hasUnsent, gaveUp } = yjsCollaboration;
   const onSharedSavingRef = useRef(onSharedSaving);
   onSharedSavingRef.current = onSharedSaving;
   useLayoutEffect(() => {
-    onSharedSavingRef.current?.(sharedDoc ? { state: saveState, flush: flushSaved } : null);
-  }, [sharedDoc, saveState, flushSaved]);
+    onSharedSavingRef.current?.(
+      sharedDoc ? { state: saveState, flush: flushSaved, hasUnsent } : null
+    );
+  }, [sharedDoc, saveState, flushSaved, hasUnsent]);
+  const onSharedGivenUpRef = useRef(onSharedGivenUp);
+  onSharedGivenUpRef.current = onSharedGivenUp;
+  useLayoutEffect(() => {
+    if (gaveUp) onSharedGivenUpRef.current?.();
+  }, [gaveUp]);
 
   // The caret after the person's edit of this block's text, so a repeated text is edited at the
   // caret (see diffText).

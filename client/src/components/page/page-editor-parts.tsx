@@ -83,8 +83,8 @@ export function PageTitle({
   );
 }
 
-/** `offline`: edits exist only in this browser and are saved when the connection returns. */
-export type PageSaveStatus = AutosaveStatus | 'offline';
+/** `offline`: edits wait in this browser for the server. `refused`: the server does not take them. */
+export type PageSaveStatus = AutosaveStatus | 'offline' | 'refused';
 
 /**
  * One status for a page whose body the shared document saves (`shared`) and whose other fields
@@ -92,6 +92,7 @@ export type PageSaveStatus = AutosaveStatus | 'offline';
  */
 export function combinedSaveStatus(fields: AutosaveStatus, shared: SaveState): PageSaveStatus {
   if (fields === 'conflict' || fields === 'error') return fields;
+  if (shared === 'refused') return 'refused';
   if (shared === 'error') return 'offline';
   if (shared === 'saving') return 'saving';
   return fields === 'idle' ? shared : fields;
@@ -100,32 +101,34 @@ export function combinedSaveStatus(fields: AutosaveStatus, shared: SaveState): P
 export function SaveStatus({ status }: { status: PageSaveStatus }) {
   const label =
     status === 'offline'
-      ? '연결 끊김 · 다시 연결되면 저장됩니다'
-      : status === 'saving'
-        ? '저장 중…'
-        : status === 'pending'
-          ? '저장 대기 중'
-          : status === 'saved'
-            ? '저장됨'
-            : status === 'error'
-              ? '저장 실패 · 다시 시도 중'
-              : status === 'conflict'
-                ? '저장되지 않음 · 다른 곳에서 바뀜'
-                : '';
+      ? '저장되지 않음 · 서버에 연결되면 저장됩니다'
+      : status === 'refused'
+        ? '저장되지 않음 · 서버가 편집을 받지 않습니다'
+        : status === 'saving'
+          ? '저장 중…'
+          : status === 'pending'
+            ? '저장 대기 중'
+            : status === 'saved'
+              ? '저장됨'
+              : status === 'error'
+                ? '저장 실패 · 다시 시도 중'
+                : status === 'conflict'
+                  ? '저장되지 않음 · 다른 곳에서 바뀜'
+                  : '';
   return (
     <span
       role="status"
       aria-live="polite"
       className={cn(
         'inline-flex min-h-6 items-center gap-1.5 font-mono text-xs',
-        status === 'error' || status === 'conflict' || status === 'offline'
+        ['error', 'conflict', 'offline', 'refused'].includes(status)
           ? 'text-destructive'
           : 'text-muted-foreground'
       )}
     >
       {status === 'saving' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
       {status === 'saved' && <Check className="h-3.5 w-3.5 text-highlight" aria-hidden="true" />}
-      {(status === 'error' || status === 'conflict' || status === 'offline') && (
+      {['error', 'conflict', 'offline', 'refused'].includes(status) && (
         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
       )}
       {label}

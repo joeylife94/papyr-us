@@ -824,4 +824,46 @@ describe('a field saved elsewhere (the body, by the shared document)', () => {
     expect(ctl.hasPendingEdits).toBe(false);
     expect(saves()).toHaveLength(1);
   });
+
+  it('closes a conflict that was only about it, and the rest saves again', async () => {
+    const ctl = controller();
+    answers.push(
+      () => conflictAnswer(stored('r2', rev('x', 'b2'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ blocks });
+    await ctl.flush();
+    expect(ctl.getSnapshot().conflict).not.toBeNull();
+    ctl.handOver('blocks', true);
+    expect(ctl.getSnapshot().conflict).toBeNull();
+    ctl.queue({ title: 'T' });
+    await ctl.flush();
+    expect(saves()[1].body).toEqual({ title: 'T', baseRevision: 'r2' });
+  });
+
+  it('is never adopted from, or a conflict with, the stored page', async () => {
+    const ctl = controller();
+    const adopted: string[][] = [];
+    ctl.handlers = {
+      adopt: (_page, fields) => adopted.push([...fields]),
+      writing: () => ['blocks'],
+    };
+    ctl.handOver('blocks', true);
+    answers.push(
+      () => conflictAnswer(stored('r2', rev('x', 'b2'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ folder: 'a' });
+    await ctl.flushSaved();
+    expect(ctl.getSnapshot().conflict).toBeNull();
+    expect(adopted.flat()).not.toContain('blocks');
+  });
+
+  it('is known by the versions this editor sent', async () => {
+    const ctl = controller();
+    answers.push(() => savedAnswer('r2'));
+    ctl.queue({ blocks });
+    await ctl.flush();
+    expect(ctl.sentBlocks()).toEqual([blocks]);
+  });
 });
