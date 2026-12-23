@@ -76,6 +76,13 @@ const COMMENT_THREADS_MIGRATION = readFileSync(
   'utf8'
 );
 
+// 0033 (WP10) adds page_yjs_states, the stored state of realtime documents, which the
+// collaboration server reads and writes.
+const PAGE_YJS_STATES_MIGRATION = readFileSync(
+  new URL('../../drizzle/0033_add_page_yjs_states.sql', import.meta.url),
+  'utf8'
+);
+
 /**
  * Applies 0022 to a pre-organization test schema and returns the default organization's id.
  * `schema` names the test schema when `pool` does not already use it as its search path.
@@ -116,6 +123,7 @@ export async function addOrganizations(
     await client.query(INVITATIONS_MIGRATION);
     await client.query(TEAM_MEMBERS_CAN_EDIT_MIGRATION);
     await client.query(COMMENT_THREADS_MIGRATION);
+    await client.query(PAGE_YJS_STATES_MIGRATION);
     const { rows } = await client.query(`SELECT id FROM organizations WHERE slug = 'default'`);
     const organizationId = Number(rows[0].id);
     // The trigger names its schema, so inserts through a pool without the search path work too.

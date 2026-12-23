@@ -3,6 +3,7 @@ import {
   wikiPages,
   pageLinks,
   pageVersions,
+  pageYjsStates,
   pageViews,
   type WikiPage,
   type NewPage,
@@ -513,6 +514,32 @@ export class DBStorage {
       .from(wikiPages)
       .where(and(eq(wikiPages.id, id), isNull(wikiPages.deletedAt)));
     return result[0];
+  }
+
+  /**
+   * The stored realtime document state of a page (a cache; see services/yjs-collaboration.ts).
+   * It carries no access rule of its own: the caller has decided access to the page.
+   */
+  async getPageYjsState(pageId: number): Promise<{ state: Buffer; epoch: string } | undefined> {
+    const [row] = await this.db
+      .select({ state: pageYjsStates.state, epoch: pageYjsStates.epoch })
+      .from(pageYjsStates)
+      .where(eq(pageYjsStates.pageId, pageId));
+    return row;
+  }
+
+  async savePageYjsState(pageId: number, state: Buffer, epoch: string): Promise<void> {
+    await this.db
+      .insert(pageYjsStates)
+      .values({ pageId, state, epoch })
+      .onConflictDoUpdate({
+        target: pageYjsStates.pageId,
+        set: { state, epoch, updatedAt: sql`now()` },
+      });
+  }
+
+  async deletePageYjsState(pageId: number): Promise<void> {
+    await this.db.delete(pageYjsStates).where(eq(pageYjsStates.pageId, pageId));
   }
 
   async getWikiPageBySlug(slug: string): Promise<WikiPage | undefined> {
