@@ -9,6 +9,10 @@
  * rebuilt the document from the database) the held document is not a replica of the server's, so a
  * fresh one replaces it, and the edits made offline are reported through `onOfflineChanges`
  * instead of being merged (which would duplicate content) or silently dropped.
+ *
+ * Edits the server refused are never merged, whatever the epoch: a session that holds them (or
+ * whose edits made offline meet an answer without the right to edit) starts over from the
+ * server's document and hands their text back the same way.
  */
 import * as Y from 'yjs';
 import type { Socket } from 'socket.io-client';
@@ -212,7 +216,15 @@ export class YjsSession {
       const bytes = base64ToBytes(data.stateVector);
       this.canEdit = data.canEdit !== false;
 
-      if (this.doc && this.epoch === data.epoch) {
+      const sameDocument = this.doc !== null && this.epoch === data.epoch;
+      // Refused by the server earlier, or made offline and refused by this answer
+      const holdsRefused =
+        sameDocument &&
+        (this.refused !== null ||
+          (!this.canEdit &&
+            this.baseline !== null &&
+            changesSince(this.baseline, readBlocks(this.doc!)) !== null));
+      if (this.doc && sameDocument && !holdsRefused) {
         // Same document: merge the server's state, then send what the server lacks (edits made
         // while disconnected).
         this.applyFromServer(bytes);
@@ -228,7 +240,7 @@ export class YjsSession {
           });
         }
       } else {
-        // First join, or the server rebuilt the document: start from a fresh one.
+        // First join, a rebuilt document, or refused edits: start from a fresh one.
         let lost: OfflineChanges | null = null;
         const refused = this.refused;
         if (this.doc) {
