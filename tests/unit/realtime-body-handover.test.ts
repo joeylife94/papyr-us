@@ -209,6 +209,7 @@ describe('asking the server to store the document', () => {
     updateBlock(confirmed.session.doc!, 'b1', { content: 'Typed' });
     const left = confirmed.session.leave();
     await vi.waitFor(() => expect(confirmed.socket.sent('yjs:save')).toHaveLength(1));
+    confirmed.socket.acks[0]({ ok: true });
     confirmed.socket.receive('yjs:saved', { success: true });
     await expect(left).resolves.toBeNull();
 
@@ -240,7 +241,8 @@ describe('asking the server to store the document', () => {
     await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
     const { requestId } = socket.sent('yjs:save')[0][1];
     socket.receive('yjs:saved', { success: true, requestId: 'an earlier one' });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Everything the answer could have set off has run once the queue is empty
+    await new Promise((resolve) => setImmediate(resolve));
     expect(done).not.toHaveBeenCalled();
     socket.receive('yjs:saved', { success: true, requestId });
     await vi.waitFor(() => expect(done).toHaveBeenCalled());
@@ -351,6 +353,39 @@ describe('the REST autosave hands the body over', () => {
     controller.queue({ blocks: [] });
     await controller.flush();
     expect(sent(fetchImpl)).toEqual([{ blocks: [], baseRevision: 'now' }]);
+  });
+
+  it('takes the revision of a title save when nothing else changed', async () => {
+    const fetchImpl = vi.fn(async () =>
+      answer(200, { revision: 'titled', fieldRevisions: { title: 't2', blocks: 'b1' } })
+    );
+    const controller = controllerFor(fetchImpl);
+    controller.queue({ title: 'T' });
+    await controller.flush();
+    controller.queue({ blocks: [] });
+    await controller.flush();
+    expect(sent(fetchImpl)[1]).toEqual({ blocks: [], baseRevision: 'titled' });
+  });
+
+  it('waits for the person, without sending again, when the document holds the body', async () => {
+    const fetchImpl = vi.fn(async () =>
+      answer(409, {
+        code: 'page_revision_conflict',
+        realtimeOpen: true,
+        currentRevision: 'opened',
+        page: opened,
+      })
+    );
+    const controller = controllerFor(fetchImpl);
+    const onBodyKept = vi.fn();
+    controller.handlers = { onBodyKept };
+    controller.queue({ blocks: [] });
+    await controller.flush();
+    await controller.flush();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(onBodyKept).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().status).toBe('conflict');
+    expect(controller.hasPendingEdits).toBe(true);
   });
 
   /** `keepBody` against a page that stores `stored` and refuses any base but its own. */
@@ -464,5 +499,82 @@ describe('refreshing page lists after realtime saves', () => {
     init();
     socket.receive('yjs:stored');
     expect(onStored).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('saving while an update was not applied', () => {
+  it('joins again and waits for the resend before asking', async () => {
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Dropped' });
+    socket.acks[0]({ ok: false, reason: 'rate-limited' });
+    const saved = session.save();
+    await vi.waitFor(() => expect(socket.sent('yjs:join')).toHaveLength(2));
+    expect(socket.sent('yjs:save')).toHaveLength(0);
+    init();
+    expect(socket.sent('yjs:update')).toHaveLength(2);
+    socket.acks[1]({ ok: true });
+    await vi.waitFor(() => expect(socket.sent('yjs:save')).toHaveLength(1));
+    socket.receive('yjs:saved', { success: true });
+    await expect(saved).resolves.toBeUndefined();
+  });
+
+  it('does not report a save that the server answered without the update', async () => {
+    vi.useFakeTimers();
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Never applied' });
+    const left = session.leave(5000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.sent('yjs:save')).toHaveLength(1);
+    socket.receive('yjs:saved', { success: true });
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(left).resolves.toMatchObject({ blocks: [{ content: 'Never applied' }] });
+    vi.useRealTimers();
+  });
+
+  it('pauses longer each time the server refuses again, up to thirty seconds', () => {
+    vi.useFakeTimers();
+    const { socket, session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Refused again and again' });
+    const pauses: number[] = [];
+    for (let round = 0; round < 7; round += 1) {
+      socket.acks.at(-1)!({ ok: false, reason: 'failed' });
+      const joins = socket.sent('yjs:join').length;
+      let waited = 0;
+      while (socket.sent('yjs:join').length === joins) {
+        vi.advanceTimersByTime(1000);
+        waited += 1000;
+      }
+      pauses.push(waited);
+      init();
+    }
+    expect(pauses).toEqual([1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]);
+    vi.useRealTimers();
+  });
+});
+
+describe('an update too large for the server', () => {
+  it('is handed back from a fresh document, and the status says so until an edit lands', () => {
+    const onOfflineChanges = vi.fn();
+    const onStatus = vi.fn();
+    const { socket, session, init } = setup({ onOfflineChanges, onStatus });
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'Far too long' });
+    socket.acks[0]({ ok: false, reason: 'too-large' });
+    expect(socket.sent('yjs:join')).toHaveLength(2);
+    init();
+    expect(contents(session)).toEqual(['Base']);
+    expect(onOfflineChanges.mock.calls[0][0]).toMatchObject({
+      cause: 'too-large',
+      blocks: [{ text: 'Far too long' }],
+    });
+    expect(onStatus.mock.calls.at(-1)![0].tooLarge).toBe(true);
+    expect(session.hasUnreceived).toBe(false);
+
+    updateBlock(session.doc!, 'b1', { content: 'Short' });
+    socket.acks.at(-1)!({ ok: true });
+    expect(onStatus.mock.calls.at(-1)![0].tooLarge).toBe(false);
   });
 });

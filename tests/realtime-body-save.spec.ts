@@ -118,7 +118,7 @@ async function setup(browser: Browser, request: Parameters<typeof registerTestUs
     await api.delete(`/api/pages/${pageId}`).catch(() => {});
     await api.dispose();
   };
-  return { api, page, pageId, link, restBodies, logs, open, joined, stored, close };
+  return { api, user, page, pageId, link, restBodies, logs, open, joined, stored, close };
 }
 
 const rows = (page: Page) => page.locator('[data-page-body] [data-block-row]');
@@ -282,6 +282,17 @@ test('leaving a page while disconnected keeps what was typed', async ({ browser,
   }
 });
 
+/** The text of every version in the page's history. */
+async function versionTexts(t: Awaited<ReturnType<typeof setup>>): Promise<string[]> {
+  const listed = await (await t.api.get(`/api/pages/${t.pageId}/versions`)).json();
+  return Promise.all(
+    listed.map(async ({ id }: { id: number }) => {
+      const version = await t.api.get(`/api/pages/${t.pageId}/versions/${id}`);
+      return (await version.json()).content;
+    })
+  );
+}
+
 /** A page stored once by the document, then typed into with the connection down. */
 async function typedOfflineAfterASave(t: Awaited<ReturnType<typeof setup>>) {
   await t.open();
@@ -332,14 +343,7 @@ test('leaving while disconnected a page someone else changed keeps the text in i
       t.page.getByText('편집 내용을 문서 기록에 보관했습니다', { exact: true })
     ).toBeVisible({ timeout: 20_000 });
     expect(await t.stored()).toBe('changed elsewhere');
-    const listed = await (await t.api.get(`/api/pages/${t.pageId}/versions`)).json();
-    const texts = await Promise.all(
-      listed.map(async ({ id }: { id: number }) => {
-        const version = await t.api.get(`/api/pages/${t.pageId}/versions/${id}`);
-        return (await version.json()).content;
-      })
-    );
-    expect(texts).toContain('saved first, then typed offline');
+    expect(await versionTexts(t)).toContain('saved first, then typed offline');
     await t.page.getByRole('link', { name: '문서 기록 보기' }).click();
     await expect(t.page.getByRole('navigation', { name: '버전 목록' })).toBeVisible();
   } finally {
@@ -367,6 +371,48 @@ test('a dropped document whose stored page cannot be read saves the screen over 
     t.link.down = false;
     await expect.poll(t.stored, { timeout: 30_000 }).toBe('typed before the document was dropped');
   } finally {
+    await t.close();
+  }
+});
+
+test('leaving while another editor is in the document keeps the text in history, and their save erases nothing', async ({
+  browser,
+  request,
+}) => {
+  const t = await setup(browser, request);
+  const context = await browser.newContext();
+  try {
+    await t.open();
+    await t.joined();
+    await field(t.page, 0).fill('saved first');
+    await expect.poll(t.stored, { timeout: 20_000 }).toBe('saved first');
+
+    // A second editor opens the page and stays idle
+    const other = await context.newPage();
+    const logs: string[] = [];
+    other.on('console', (message) => logs.push(message.text()));
+    await loginPageWithCookies(other, t.user.email, t.user.password);
+    await other.goto(t.page.url());
+    await expect
+      .poll(() => logs.some((log) => log.startsWith('[Yjs] Document initialized')))
+      .toBe(true);
+
+    t.link.down = true;
+    await t.link.drop();
+    await expect(t.page.getByText('Yjs 연결 끊김')).toBeVisible();
+    await field(t.page, 0).fill('saved first, then typed offline');
+    await leaveByBreadcrumb(t.page);
+    await expect(
+      t.page.getByText('편집 내용을 문서 기록에 보관했습니다', { exact: true })
+    ).toBeVisible({ timeout: 20_000 });
+
+    // The other editor's save, answered before the page is read again
+    await other.keyboard.press('ControlOrMeta+s');
+    await expect(field(other, 0)).toHaveValue('saved first');
+    expect(await t.stored()).toBe('saved first');
+    expect(await versionTexts(t)).toContain('saved first, then typed offline');
+  } finally {
+    await context.close();
     await t.close();
   }
 });

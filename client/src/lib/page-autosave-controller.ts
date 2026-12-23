@@ -89,6 +89,11 @@ export interface AutosaveHandlers {
    * refusal is decided, so such a field is never silently replaced.
    */
   writing?: () => PageField[];
+  /**
+   * The server refused a body because people are in the page's realtime document, and kept it in
+   * the page's history.
+   */
+  onBodyKept?: () => void;
 }
 
 export interface AutosaveOptions {
@@ -416,7 +421,10 @@ export class AutosaveController {
       if (res.status === 409) {
         const refused = await res.json().catch(() => null);
         if (refused?.code === 'page_revision_conflict' && refused.page) {
-          this.refused(body, refused.page, String(refused.currentRevision));
+          const revision = String(refused.currentRevision);
+          if (refused.realtimeOpen && !this.bodyElsewhere) {
+            this.heldByDocument(body, refused.page, revision);
+          } else this.refused(body, refused.page, revision);
           return;
         }
       }
@@ -429,6 +437,14 @@ export class AutosaveController {
         // Saved without a base: the answer also covers changes this editor has not seen, so only
         // what was written here becomes known
         const written = Object.keys(body) as PageField[];
+        const answered = result.fieldRevisions as FieldRevisions;
+        // Nothing else changed since this editor last knew the page: the new revision is safe
+        if (
+          typeof result.revision === 'string' &&
+          PAGE_FIELDS.every((f) => written.includes(f) || answered[f] === this.known?.[f])
+        ) {
+          this.base = result.revision;
+        }
         this.known = { ...this.known };
         for (const field of written) this.known[field] = result.fieldRevisions[field];
       }
@@ -481,6 +497,22 @@ export class AutosaveController {
 
   private writingNow(): PageField[] {
     return this.handlers.writing?.() ?? [];
+  }
+
+  /**
+   * Sending it again would be refused again, so this waits for the person like any conflict:
+   * edits are collected, and "keep mine" succeeds once nobody else is in the document.
+   */
+  private heldByDocument(body: AutosavePatch, page: PageWithRevision, currentRevision: string) {
+    this.pending = { ...body, ...this.pending };
+    this.hasPending = true;
+    this.failures = 0;
+    this.clearTimers();
+    this.set({
+      status: 'conflict',
+      conflict: this.conflictOf(page, currentRevision, ['blocks']),
+    });
+    this.handlers.onBodyKept?.();
   }
 
   private refused(body: AutosavePatch, page: PageWithRevision, currentRevision: string) {

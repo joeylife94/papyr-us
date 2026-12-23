@@ -643,7 +643,7 @@ function EditablePageBody({
   // otherwise the REST autosave does, like every other field. The handle is read at the moment of
   // an edit; `realtime` is what the header shows.
   const realtimeRef = useRef<RealtimeBody | null>(null);
-  const [realtime, setRealtime] = useState({ owns: false, synced: false });
+  const [realtime, setRealtime] = useState({ owns: false, synced: false, tooLarge: false });
   const [bodyEdited, setBodyEdited] = useState(false);
   // Body edits made over REST that a realtime document has yet to take over
   const restBodyRef = useRef<RestBody | null>(null);
@@ -685,6 +685,21 @@ function EditablePageBody({
   const showPage = (source: PageWithRevision) =>
     adoptFields(source, ['title', 'blocks', 'tags', 'folder', 'icon', 'cover']);
 
+  // Text the server would not write over the page is in its history: say so, with the way there
+  const keptToast = useRef<{ dismiss: () => void } | null>(null);
+  const tellKept = () => {
+    void queryClient.invalidateQueries({ queryKey: [`/api/pages/${page.id}/versions`] });
+    keptToast.current = toast({
+      title: '편집 내용을 문서 기록에 보관했습니다',
+      description: '문서를 덮어쓰지 않았습니다. 저장하지 못한 편집은 버전 기록에 있습니다.',
+      action: (
+        <ToastAction altText="문서 기록 보기" asChild>
+          <Link to={`/page/${page.slug}?history=1`}>문서 기록 보기</Link>
+        </ToastAction>
+      ),
+    });
+  };
+
   const {
     status,
     queue,
@@ -704,6 +719,7 @@ function EditablePageBody({
     page,
     guarded: !flags.FEATURE_COLLABORATION,
     adopt: adoptFields,
+    onBodyKept: tellKept,
     // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
     writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
     onSaved: () => {
@@ -755,6 +771,8 @@ function EditablePageBody({
     takeOver: () => {
       const held = restBodyRef.current;
       restBodyRef.current = null;
+      // A save refused while joining: the document takes that text now
+      if (held) keptToast.current?.dismiss();
       void releaseBody();
       return held;
     },
@@ -781,17 +799,7 @@ function EditablePageBody({
     onLeftUnsaved: ({ blocks: left, confirmed }: UnsavedBody) => {
       void keepBody(left, confirmed).then((outcome) => {
         if (outcome === 'kept') {
-          void queryClient.invalidateQueries({ queryKey: [`/api/pages/${page.id}/versions`] });
-          toast({
-            title: '편집 내용을 문서 기록에 보관했습니다',
-            description:
-              '그사이 문서가 바뀌어 덮어쓰지 않았습니다. 저장하지 못한 편집은 버전 기록에 있습니다.',
-            action: (
-              <ToastAction altText="문서 기록 보기" asChild>
-                <Link to={`/page/${page.slug}?history=1`}>문서 기록 보기</Link>
-              </ToastAction>
-            ),
-          });
+          tellKept();
         } else if (outcome === 'failed') {
           toast({ title: '마지막 편집을 저장하지 못했습니다', variant: 'destructive' });
         }
@@ -854,8 +862,9 @@ function EditablePageBody({
   };
 
   // A body edit is shown as saved only while the document that holds it is in step with the server
-  const shownStatus =
-    realtime.owns && bodyEdited && (status === 'idle' || status === 'saved')
+  const shownStatus = realtime.tooLarge
+    ? 'too-large'
+    : realtime.owns && bodyEdited && (status === 'idle' || status === 'saved')
       ? realtime.synced
         ? 'saved'
         : 'pending'

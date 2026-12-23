@@ -82,7 +82,7 @@ export function PageTitle({
   );
 }
 
-export function SaveStatus({ status }: { status: AutosaveStatus }) {
+export function SaveStatus({ status }: { status: AutosaveStatus | 'too-large' }) {
   const label =
     status === 'saving'
       ? '저장 중…'
@@ -94,19 +94,23 @@ export function SaveStatus({ status }: { status: AutosaveStatus }) {
             ? '저장 실패 · 다시 시도 중'
             : status === 'conflict'
               ? '저장되지 않음 · 다른 곳에서 바뀜'
-              : '';
+              : status === 'too-large'
+                ? '저장 실패 · 편집이 너무 큽니다'
+                : '';
   return (
     <span
       role="status"
       aria-live="polite"
       className={cn(
         'inline-flex min-h-6 items-center gap-1.5 font-mono text-xs',
-        status === 'error' || status === 'conflict' ? 'text-destructive' : 'text-muted-foreground'
+        status === 'error' || status === 'conflict' || status === 'too-large'
+          ? 'text-destructive'
+          : 'text-muted-foreground'
       )}
     >
       {status === 'saving' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
       {status === 'saved' && <Check className="h-3.5 w-3.5 text-highlight" aria-hidden="true" />}
-      {(status === 'error' || status === 'conflict') && (
+      {(status === 'error' || status === 'conflict' || status === 'too-large') && (
         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
       )}
       {label}

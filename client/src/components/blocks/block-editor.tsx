@@ -288,8 +288,12 @@ export function BlockEditor({
   const bodySynced =
     yjsCollaboration.isConnected && yjsCollaboration.isSynced && yjsCollaboration.canEdit;
   useEffect(() => {
-    realtimeBody?.onStatus({ owns: sharedDoc, synced: bodySynced });
-  }, [sharedDoc, bodySynced]);
+    realtimeBody?.onStatus({
+      owns: sharedDoc,
+      synced: bodySynced,
+      tooLarge: yjsCollaboration.tooLarge,
+    });
+  }, [sharedDoc, bodySynced, yjsCollaboration.tooLarge]);
 
   // The caret after the person's edit of this block's text, so a repeated text is edited at the
   // caret (see diffText).

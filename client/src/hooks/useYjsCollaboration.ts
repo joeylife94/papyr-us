@@ -30,7 +30,7 @@ export type { OfflineChanges };
 export interface RealtimeBodyOwner {
   /** Set while the editor is mounted; read at the moment a body edit is made. */
   handle: { current: RealtimeBody | null };
-  onStatus: (status: { owns: boolean; synced: boolean }) => void;
+  onStatus: (status: { owns: boolean; synced: boolean; tooLarge: boolean }) => void;
   takeOver: () => RestBody | null;
   onDropped: (unsaved: OfflineChanges | null) => void;
   /** The page was left and the server does not have this body. */
@@ -71,6 +71,8 @@ interface YjsCollaborationState {
   hasDocument: boolean;
   /** The server takes edits from this person. */
   canEdit: boolean;
+  /** The server refused text as too large. */
+  tooLarge: boolean;
   users: User[];
 }
 
@@ -123,6 +125,7 @@ export function useYjsCollaboration({
     isSynced: false,
     hasDocument: false,
     canEdit: true,
+    tooLarge: false,
     users: [],
   });
 
@@ -171,6 +174,7 @@ export function useYjsCollaboration({
               isSynced: false,
               hasDocument: false,
               canEdit: true,
+              tooLarge: false,
               users: [],
             }
       );
@@ -250,7 +254,7 @@ export function useYjsCollaboration({
       onDropped: (unsaved) => {
         if (!closed) callbacksRef.current.body?.onDropped(unsaved);
       },
-      onStatus: ({ connected, synced, hasDocument, canEdit, userCount }) => {
+      onStatus: ({ connected, synced, hasDocument, canEdit, tooLarge, userCount }) => {
         if (closed) return;
         setState((prev) => ({
           ...prev,
@@ -258,6 +262,7 @@ export function useYjsCollaboration({
           isSynced: synced,
           hasDocument,
           canEdit,
+          tooLarge,
           userCount: userCount ?? prev.userCount,
         }));
         if (userCount !== undefined) callbacksRef.current.onUserCountChange?.(userCount);
@@ -329,9 +334,10 @@ export function useYjsCollaboration({
       left = callbacksRef.current.body;
       closed = true;
       void session.leave().then((unsaved) => {
-        if (unsaved) left?.onLeftUnsaved(unsaved);
         session.destroy();
         socket.disconnect();
+        // Out of the document first: the server takes no body over REST while anyone is in it
+        if (unsaved) left?.onLeftUnsaved(unsaved);
       });
       setState((prev) => ({ ...prev, hasDocument: false, isSynced: false, isConnected: false }));
     };

@@ -47,7 +47,7 @@ const SAVE_TIMEOUT_MS = 15_000;
 const RESEND_BASE_MS = 1000;
 const RESEND_MAX_MS = 30_000;
 /** Refusals of an update that sending it again cannot change. */
-const FINAL_REFUSALS = new Set(['not-allowed', 'too-large']);
+const FINAL_REFUSALS = new Set(['not-allowed']);
 
 /** Unconfirmed body text left behind: what the document holds, and what the server last had. */
 export interface UnsavedBody {
@@ -56,7 +56,7 @@ export interface UnsavedBody {
 }
 
 /** Edits that were not applied; `cause` when the server's document did not replace a held one. */
-export type OfflineChanges = BlockChanges & { cause?: 'changed-meanwhile' };
+export type OfflineChanges = BlockChanges & { cause?: 'changed-meanwhile' | 'too-large' };
 
 export interface SessionOptions {
   documentId: string;
@@ -68,6 +68,8 @@ export interface SessionOptions {
     synced: boolean;
     hasDocument: boolean;
     canEdit: boolean;
+    /** The server refused text as too large to take; it was handed back. */
+    tooLarge: boolean;
     userCount?: number;
   }) => void;
   /**
@@ -148,6 +150,11 @@ export class YjsSession {
   // The body as this browser and the server last agreed on it
   private confirmed: Block[] = [];
   private saveSequence = 0;
+  private tooLarge = false;
+  // An update was refused in a way that sending it again cannot change
+  private refusedForGood = false;
+  // Re-checked when something a waiting save depends on changes
+  private waiters = new Set<() => void>();
   // Saves run one at a time: the server's answer does not say which request it is for
   private saving: Promise<void> = Promise.resolve();
 
@@ -186,6 +193,30 @@ export class YjsSession {
     this.doc?.destroy();
     this.doc = null;
     this.synced = false;
+    this.notify();
+  }
+
+  private notify() {
+    for (const check of Array.from(this.waiters)) check();
+  }
+
+  /** Resolves once `ready` holds; rejects without a connection, or at `deadline`. */
+  private until(ready: () => boolean, deadline: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const done = (error?: string) => {
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        if (error) reject(new Error(error));
+        else resolve();
+      };
+      const check = () => {
+        if (!this.doc || !this.socket.connected) done('Not connected');
+        else if (ready()) done();
+      };
+      const timer = setTimeout(() => done('Save timed out'), Math.max(0, deadline - Date.now()));
+      this.waiters.add(check);
+      check();
+    });
   }
 
   /** Whether closing now would lose something: a change the server has not said it received. */
@@ -196,6 +227,18 @@ export class YjsSession {
   /** Remembers the body while nothing of this browser's is missing from the server. */
   private confirm() {
     if (this.doc && !this.hasUnreceived) this.confirmed = readBlocks(this.doc);
+  }
+
+  /**
+   * The server takes no update this large: start over from its document and hand the text back,
+   * as with any refused edit.
+   */
+  private handBackTooLarge() {
+    if (!this.doc || this.refused) return;
+    this.refused = readBlocks(this.doc);
+    this.tooLarge = true;
+    this.status();
+    this.join();
   }
 
   private stopResend() {
@@ -209,7 +252,11 @@ export class YjsSession {
    */
   private resendLater(reason: string | undefined) {
     this.lost = true;
-    if (reason && FINAL_REFUSALS.has(reason)) return;
+    if (reason === 'too-large') return this.handBackTooLarge();
+    if (reason && FINAL_REFUSALS.has(reason)) {
+      this.refusedForGood = true;
+      return;
+    }
     if (this.resendTimer !== undefined) return;
     const delay = Math.min(RESEND_BASE_MS * 2 ** this.resends, RESEND_MAX_MS);
     this.resends += 1;
@@ -229,10 +276,15 @@ export class YjsSession {
         this.received = Math.max(this.received, sequence);
         if (answer?.ok === false) {
           this.resendLater(answer.reason);
-          return;
+        } else {
+          if (!this.lost) this.resends = 0;
+          if (this.tooLarge) {
+            this.tooLarge = false;
+            this.status();
+          }
+          this.confirm();
         }
-        if (!this.lost) this.resends = 0;
-        this.confirm();
+        this.notify();
       }
     );
   }
@@ -288,6 +340,7 @@ export class YjsSession {
       synced: this.synced,
       hasDocument: this.doc !== null,
       canEdit: this.canEdit,
+      tooLarge: this.tooLarge,
       ...extra,
     });
   }
@@ -303,11 +356,41 @@ export class YjsSession {
     this.join();
   };
 
-  /** Asks the server to store the document now; resolves once it answers that it has. */
+  /**
+   * Asks the server to store the document now; resolves once it answers that it has, with every
+   * update sent before the request in it.
+   */
   save(timeoutMs = SAVE_TIMEOUT_MS): Promise<void> {
-    const run = this.saving.catch(() => undefined).then(() => this.requestSave(timeoutMs));
+    const run = this.saving.catch(() => undefined).then(() => this.saveAll(timeoutMs));
     this.saving = run;
     return run;
+  }
+
+  private async saveAll(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.lost) await this.sendLost(deadline);
+      // The server handles messages in order: it has answered these before it answers the save
+      const upTo = this.sent;
+      await this.requestSave(deadline - Date.now());
+      if (!this.lost && this.received >= upTo) return;
+      if (Date.now() >= deadline) throw new Error('Save timed out');
+    }
+  }
+
+  /** Joins again to send what the server did not apply, until it has applied all of it. */
+  private async sendLost(deadline: number): Promise<void> {
+    while (this.lost) {
+      if (this.refusedForGood) throw new Error('The server refused an edit');
+      this.stopResend();
+      this.join();
+      await this.until(() => !this.joining && this.received >= this.sent, deadline);
+      if (this.lost) {
+        const pause = Math.min(RESEND_BASE_MS, Math.max(0, deadline - Date.now()));
+        await new Promise((resolve) => setTimeout(resolve, pause));
+        if (Date.now() >= deadline) throw new Error('Save timed out');
+      }
+    }
   }
 
   private requestSave(timeoutMs: number): Promise<void> {
@@ -376,6 +459,7 @@ export class YjsSession {
     this.held = [];
     this.stopResend();
     this.status();
+    this.notify();
   };
 
   private onInit = (data: InitPayload) => {
@@ -411,6 +495,7 @@ export class YjsSession {
         this.received = this.sent;
         this.offline = false;
         this.lost = false;
+        this.refusedForGood = false;
         // An update with nothing in it is two bytes long
         if (missing.byteLength > 2 && this.canEdit) this.sendUpdate(missing);
       } else {
@@ -434,7 +519,9 @@ export class YjsSession {
         this.received = this.sent;
         this.offline = false;
         this.lost = false;
+        this.refusedForGood = false;
         this.confirmed = readBlocks(this.doc);
+        if (lost && refused && this.tooLarge) lost = { ...lost, cause: 'too-large' };
         if (lost) this.options.onOfflineChanges?.(lost);
       }
       this.epoch = data.epoch;
@@ -444,6 +531,7 @@ export class YjsSession {
       this.baseline = readBlocks(this.doc!);
       this.confirm();
       this.status({ userCount: data.userCount });
+      this.notify();
       this.options.onLog?.('Document initialized', {
         documentId: this.options.documentId,
         userCount: data.userCount,
@@ -489,9 +577,12 @@ export class YjsSession {
     this.lost = false;
     this.received = this.sent;
     this.confirmed = [];
+    this.refusedForGood = false;
+    this.tooLarge = false;
     this.stopResend();
     this.held = [];
     this.status();
+    this.notify();
     this.options.onDropped?.(unsaved);
   }
 

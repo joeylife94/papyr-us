@@ -35,9 +35,11 @@ export function OfflineChangesNotice({ changes, onDismiss }: OfflineChangesNotic
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
         <div className="min-w-0 flex-1 space-y-2">
           <p className="font-medium">
-            {changes.cause === 'changed-meanwhile'
-              ? '문서를 여는 동안 다른 곳에서 내용이 바뀌어 입력한 편집을 적용하지 못했습니다. 지금은 서버의 내용이 표시됩니다.'
-              : '연결이 끊긴 동안 한 편집을 적용하지 못했습니다. 문서가 서버에서 다시 만들어져 지금은 서버의 내용이 표시됩니다.'}
+            {changes.cause === 'too-large'
+              ? '편집이 너무 커서 서버가 받지 않았습니다. 지금은 서버의 내용이 표시됩니다. 나누어 다시 붙여넣으세요.'
+              : changes.cause === 'changed-meanwhile'
+                ? '문서를 여는 동안 다른 곳에서 내용이 바뀌어 입력한 편집을 적용하지 못했습니다. 지금은 서버의 내용이 표시됩니다.'
+                : '연결이 끊긴 동안 한 편집을 적용하지 못했습니다. 문서가 서버에서 다시 만들어져 지금은 서버의 내용이 표시됩니다.'}
           </p>
           {changes.removed > 0 && (
             <p className="text-muted-foreground">
