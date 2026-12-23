@@ -56,6 +56,8 @@ const OTHER_DOC = `page-${OTHER_ID}`;
 const HIDDEN_ID = 79;
 let otherPage: Stored;
 let legacyPermission: string | null = null;
+/** Makes the next page write wait. */
+let holdWrite: (() => Promise<void>) | null = null;
 
 const sockets: Socket[] = [];
 const sessions: YjsSession[] = [];
@@ -73,6 +75,7 @@ const storage: any = {
           ? page
           : undefined,
   updateWikiPage: async (id: number, data: Partial<Stored>) => {
+    await holdWrite?.();
     if (id !== PAGE_ID || trashed) return undefined;
     page = { ...page, ...data, updatedAt: new Date() };
     return page;
@@ -134,6 +137,7 @@ afterEach(async () => {
   canEditPage = true;
   trashed = false;
   legacyPermission = null;
+  holdWrite = null;
 });
 
 function resetOtherPage() {
@@ -717,4 +721,68 @@ it('the server says it received an update, and that it stored the document', asy
     () => stored,
     (times) => times === 1
   );
+});
+
+it('saves of one document run one after the other, so the later text is what stays', async () => {
+  resetPage([block('s1', 'start')]);
+  const client = await join();
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  // Only the first write is slow
+  holdWrite = () => {
+    holdWrite = null;
+    return gate;
+  };
+  updateBlock(client.session.doc!, 's1', { content: 'first' });
+  await waitFor(
+    () => !client.session.hasUnreceived,
+    (received) => received
+  );
+  const first = manager!.saveDoc(DOC, 'manual');
+  await waitFor(
+    () => holdWrite,
+    (hook) => hook === null
+  );
+  updateBlock(client.session.doc!, 's1', { content: 'second' });
+  await waitFor(
+    () => !client.session.hasUnreceived,
+    (received) => received
+  );
+  const second = manager!.saveDoc(DOC, 'manual');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  open();
+  await Promise.all([first, second]);
+  expect(page.blocks[0].content).toBe('second');
+  expect(manager!.getDoc(DOC)!.dirty).toBe(false);
+});
+
+it('a connection may ask for ten saves a minute, and each answer names its request', async () => {
+  resetPage([block('l1', 'start')]);
+  const client = await join();
+  const answers: Array<{ success: boolean; requestId?: string }> = [];
+  client.socket.on('yjs:saved', (answer) => answers.push(answer));
+  for (let n = 1; n <= 11; n += 1) {
+    client.socket.emit('yjs:save', { documentId: DOC, pageId: PAGE_ID, requestId: `r${n}` });
+  }
+  await waitFor(
+    () => answers.length,
+    (count) => count === 11
+  );
+  expect(answers.map((answer) => answer.requestId)).toContain('r11');
+  expect(answers.filter((answer) => answer.success)).toHaveLength(10);
+});
+
+it('a document left idle takes the page as it is now on the next join', async () => {
+  resetPage([block('c1', 'before')]);
+  const first = await join();
+  const epoch = first.session.epoch;
+  first.socket.disconnect();
+  await waitFor(
+    () => manager!.getDoc(DOC)!.clients.size,
+    (clients) => clients === 0
+  );
+  page = { ...page, blocks: [block('c1', 'saved elsewhere')] };
+  const second = await join();
+  expect(second.blocks()[0].content).toBe('saved elsewhere');
+  expect(second.session.epoch).not.toBe(epoch);
 });

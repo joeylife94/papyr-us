@@ -104,6 +104,8 @@ function getCollabConfig(): CollabConfig {
 
 /** The longest an edit waits for the debounced save while further edits keep arriving. */
 const SAVE_MAX_WAIT_MS = 10_000;
+/** Saves one connection may ask for in a minute; they do not count against the document's limit. */
+const MANUAL_SAVES_PER_MIN = 10;
 
 /** Transaction origin for server-side reloads: broadcast to clients, but not a new edit to save. */
 const RELOAD_ORIGIN = 'papyrus:reload-from-db';
@@ -199,6 +201,11 @@ function createSaveLimiter() {
       win.count += 1;
       return true;
     },
+    /** How long until the window of `key` is over. */
+    waitMs(key: string): number {
+      const win = windows.get(key);
+      return win ? Math.max(0, win.startedAt + 60_000 - Date.now()) : 0;
+    },
   };
 }
 
@@ -229,6 +236,8 @@ type DocState = {
   clients: Set<string>;
   lastAccessAt: number;
   dirty: boolean;
+  /** Set when the last client left, until the next join has checked the document against the page. */
+  left?: boolean;
   /** Counts the edits, so a save knows whether one arrived after it read the document. */
   edits: number;
   /** Set once a save found the page no longer editable: nothing more is saved until a rejoin. */
@@ -237,6 +246,10 @@ type DocState = {
   debounceTimer?: NodeJS.Timeout;
   /** When the first edit the pending debounced save waits on arrived. */
   debounceSince?: number;
+  /** Set while a save the limiter held back waits for the next window. */
+  retryTimer?: NodeJS.Timeout;
+  /** The saves of this document that are running or waiting, one after the other. */
+  saving?: Promise<unknown>;
   snapshotTimer?: NodeJS.Timeout;
   ttlTimer?: NodeJS.Timeout;
   metrics: DocMetrics;
@@ -513,6 +526,31 @@ export class YjsCollaborationManager {
     return await creating;
   }
 
+  /**
+   * A document with nothing unsaved that no longer reads as the page does takes the page's blocks,
+   * under a new epoch (a client's copy of the old one is not a replica of it).
+   */
+  private async catchUp(doc: DocState): Promise<void> {
+    const edits = doc.edits;
+    if (await this.readsAsPage(doc)) return;
+    const page = await this.storage.getWikiPage(doc.pageId);
+    if (!page || doc.edits !== edits || doc.clients.size > 0) return;
+    seedBlocks(doc.ydoc, blocksForPage(page), RELOAD_ORIGIN);
+    doc.epoch = randomUUID();
+    await this.storeState(doc.pageId, Y.encodeStateAsUpdate(doc.ydoc), doc.epoch);
+  }
+
+  /** Whether the stored page is there and holds the same body as the document. */
+  private async readsAsPage(doc: DocState): Promise<boolean> {
+    const page = await this.storage.getWikiPage(doc.pageId);
+    if (!page) return false;
+    const seeded = new Y.Doc();
+    seedBlocks(seeded, blocksForPage(page));
+    const same = jsonEqual(savedForm(readBlocks(doc.ydoc)), savedForm(readBlocks(seeded)));
+    seeded.destroy();
+    return same;
+  }
+
   /** What a socket may do is tied to the document it joined: leaving one leaves no right behind. */
   private clearSocketRights(socket: Socket): void {
     socket.data.documentId = undefined;
@@ -544,6 +582,7 @@ export class YjsCollaborationManager {
     doc.clients.delete(socket.id);
     doc.lastAccessAt = Date.now();
     if (doc.clients.size === 0) {
+      doc.left = true;
       this.stopSnapshotTimer(doc);
       this.scheduleTtlUnload(doc);
     }
@@ -563,6 +602,9 @@ export class YjsCollaborationManager {
     rights?: { canEdit: boolean; permission: PermissionLevel | null }
   ): Promise<{ canEdit: boolean; permission: PermissionLevel | null }> {
     const doc = await this.getOrCreate(documentId, pageId);
+    // A document nobody is in may be older than the page: another writer may have saved since
+    if (doc.left && doc.clients.size === 0 && !doc.dirty && !doc.saving) await this.catchUp(doc);
+    doc.left = false;
     doc.lastAccessAt = Date.now();
     // A new join checks the page again: the next save finds out whether it can be written
     doc.pageNotEditable = false;
@@ -693,6 +735,8 @@ export class YjsCollaborationManager {
   }
 
   private scheduleDebouncedSave(doc: DocState): void {
+    // A held-back save is already due, and it reads the document when it runs
+    if (doc.retryTimer) return;
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
     else doc.debounceSince = Date.now();
     const latest = (doc.debounceSince ?? Date.now()) + SAVE_MAX_WAIT_MS;
@@ -796,6 +840,10 @@ export class YjsCollaborationManager {
       clearTimeout(doc.debounceTimer);
       doc.debounceTimer = undefined;
     }
+    if (doc.retryTimer) {
+      clearTimeout(doc.retryTimer);
+      doc.retryTimer = undefined;
+    }
     this.stopSnapshotTimer(doc);
     for (const socketId of doc.clients) {
       const socket = this.namespace.sockets.get(socketId);
@@ -812,22 +860,55 @@ export class YjsCollaborationManager {
     });
   }
 
-  async saveDoc(documentId: string, reason: SaveReason): Promise<SaveOutcome> {
+  /**
+   * Saves of one document run one after the other: each reads the document when it starts, so a
+   * later save never finishes before an earlier one and is overwritten by it.
+   */
+  saveDoc(documentId: string, reason: SaveReason): Promise<SaveOutcome> {
     const doc = this.docs.get(documentId);
-    if (!doc) return 'skipped';
+    if (!doc) return Promise.resolve('skipped');
+    const run = doc.saving
+      ? doc.saving.then(() => this.writeDoc(doc, reason))
+      : this.writeDoc(doc, reason);
+    const settled: Promise<void> = run
+      .then(
+        () => undefined,
+        () => undefined
+      )
+      .then(() => {
+        if (doc.saving === settled) doc.saving = undefined;
+      });
+    doc.saving = settled;
+    return run;
+  }
+
+  private async writeDoc(doc: DocState, reason: SaveReason): Promise<SaveOutcome> {
+    const { documentId } = doc;
     if (doc.pageNotEditable) return 'not-editable';
     if (!doc.dirty && reason !== 'manual') return 'skipped';
 
-    // Per-doc save limiter to avoid excessive writes even if misconfigured.
-    if (!this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)) {
-      logger.warn('Throttled Yjs save (rate limit)', { documentId, reason });
+    // The automatic saves of an open document are limited; one held back runs when the window is
+    // over. A save that was asked for is limited per connection, and the last save before a
+    // document is unloaded is the only chance to keep it.
+    if (
+      (reason === 'debounce' || reason === 'interval') &&
+      !this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)
+    ) {
+      logger.warn('Held back a Yjs save (rate limit)', { documentId, reason });
+      doc.retryTimer ??= setTimeout(() => {
+        doc.retryTimer = undefined;
+        void this.saveDoc(documentId, 'debounce');
+      }, this.saveLimiter.waitMs(documentId));
       return 'skipped';
     }
 
     const startedAt = Date.now();
-    doc.metrics.savesAttempted += 1;
 
     try {
+      // Asked for with nothing new: if the page holds what the document does, nothing is written
+      if (!doc.dirty && (await this.readsAsPage(doc))) return 'saved';
+      doc.metrics.savesAttempted += 1;
+
       const blocks = readBlocks(doc.ydoc);
       // Taken with the blocks, before anything is awaited: the stored state is the one they read
       const state = Y.encodeStateAsUpdate(doc.ydoc);
@@ -894,6 +975,7 @@ export class YjsCollaborationManager {
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
     if (doc.snapshotTimer) clearInterval(doc.snapshotTimer);
     if (doc.ttlTimer) clearTimeout(doc.ttlTimer);
+    if (doc.retryTimer) clearTimeout(doc.retryTimer);
 
     doc.ydoc.off('update', doc.updateListener);
     doc.clients.clear();
@@ -1098,14 +1180,18 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     };
 
     // Receive updates from client
-    // `received` tells the sender its update is in the server's document
-    type Received = (() => void) | undefined;
+    // The answer tells the sender whether its update is in the server's document
+    type Received = ((answer: { ok: boolean; reason?: string }) => void) | undefined;
     socket.on(
       'yjs:update',
       async (data: { documentId: string; update: string }, ack?: Received) => {
+        const answer = (ok: boolean, reason?: string) => {
+          if (typeof ack === 'function') ack(ok ? { ok } : { ok, reason });
+        };
         try {
           if (!rate.allow(`${socket.id}:update`, cfg.rateLimitUpdatesPerSec)) {
             logger.warn('Rate-limited Yjs update', { socketId: socket.id });
+            answer(false, 'rate-limited');
             return;
           }
 
@@ -1116,6 +1202,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
               message: 'Not joined to this document',
               code: 'NOT_JOINED',
             });
+            answer(false, 'not-joined');
             return;
           }
 
@@ -1132,6 +1219,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
               message: 'You do not have permission to edit this page.',
               code: 'EDIT_PERMISSION_REQUIRED',
             });
+            answer(false, 'not-allowed');
             return;
           }
           // ===== END PERMISSION CHECK =====
@@ -1139,6 +1227,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           const doc = yjsManager!.getDoc(documentId);
           if (!doc) {
             socket.emit('yjs:error', { message: 'Document not loaded', code: 'DOC_NOT_LOADED' });
+            answer(false, 'not-loaded');
             return;
           }
 
@@ -1151,6 +1240,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
               message: 'Update payload too large',
               code: 'PAYLOAD_TOO_LARGE',
             });
+            answer(false, 'too-large');
             return;
           }
           const updateBuffer = Buffer.from(update, 'base64');
@@ -1159,10 +1249,11 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
               message: 'Update payload too large',
               code: 'PAYLOAD_TOO_LARGE',
             });
+            answer(false, 'too-large');
             return;
           }
           Y.applyUpdate(doc.ydoc, updateBuffer, socket.id); // Use socket.id as origin
-          if (typeof ack === 'function') ack();
+          answer(true);
 
           logger.debug('Applied Yjs update', {
             documentId,
@@ -1174,6 +1265,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           logger.error('Error applying Yjs update:', {
             error: error instanceof Error ? error.message : 'Unknown error',
           });
+          answer(false, 'failed');
         }
       }
     );
@@ -1193,23 +1285,32 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     });
 
     // Manual save request
-    socket.on('yjs:save', async (data: { documentId: string; pageId: number }) => {
+    type SaveRequest = { documentId: string; pageId: number; requestId?: string };
+    const manualSaves = createSaveLimiter();
+    socket.on('yjs:save', async (data: SaveRequest) => {
+      // The answer names the request it is for, so a late one confirms no other
+      const answer = (result: { success: boolean; error?: string }) =>
+        socket.emit('yjs:saved', { ...result, requestId: data?.requestId });
       try {
         const { documentId } = data;
         if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) {
-          socket.emit('yjs:saved', { success: false, error: 'Not joined' });
+          answer({ success: false, error: 'Not joined' });
           return;
         }
 
         // Only allow manual save by editors/owners
         if (!yjsManager!.canEditIn(socket, documentId)) {
-          socket.emit('yjs:saved', { success: false, error: 'Edit permission required' });
+          answer({ success: false, error: 'Edit permission required' });
+          return;
+        }
+
+        if (!manualSaves.allow(socket.id, MANUAL_SAVES_PER_MIN)) {
+          answer({ success: false, error: 'Save skipped' });
           return;
         }
 
         const outcome = await yjsManager!.saveDoc(documentId, 'manual');
-        socket.emit(
-          'yjs:saved',
+        answer(
           outcome === 'saved'
             ? { success: true }
             : {
@@ -1226,7 +1327,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
         logger.error('Error saving document:', {
           error: error instanceof Error ? error.message : 'Unknown error',
         });
-        socket.emit('yjs:saved', { success: false, error: 'Save failed' });
+        answer({ success: false, error: 'Save failed' });
       }
     });
 
