@@ -788,3 +788,40 @@ describe('flushSaved', () => {
     expect(ctl.getSnapshot().status).toBe('conflict');
   });
 });
+
+describe('a field saved elsewhere (the body, by the shared document)', () => {
+  const blocks = [{ id: 'b1', type: 'paragraph', content: 'x' }] as any;
+
+  it('is taken out of what waits to be saved, and the rest is still sent', async () => {
+    const ctl = controller();
+    answers.push(() => savedAnswer('r2'));
+    ctl.queue({ blocks, title: 'T' });
+    ctl.handOver('blocks', true);
+    await ctl.flush();
+    expect(saves()).toHaveLength(1);
+    expect(saves()[0].body).toEqual({ title: 'T', baseRevision: 'r1' });
+  });
+
+  it('leaves nothing to save when it was all that waited', async () => {
+    const ctl = controller();
+    ctl.queue({ blocks });
+    ctl.handOver('blocks', true);
+    expect(ctl.hasPendingEdits).toBe(false);
+    expect(ctl.getSnapshot().status).toBe('idle');
+    await ctl.flush();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('is not sent again when the save that was on its way fails', async () => {
+    const ctl = controller();
+    let fail!: (e: Error) => void;
+    answers.push(() => new Promise<Response>((_resolve, reject) => (fail = reject)));
+    ctl.queue({ blocks });
+    const sending = ctl.flush();
+    ctl.handOver('blocks', true);
+    fail(new Error('gone'));
+    await sending;
+    expect(ctl.hasPendingEdits).toBe(false);
+    expect(saves()).toHaveLength(1);
+  });
+});

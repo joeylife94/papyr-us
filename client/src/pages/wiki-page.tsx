@@ -22,13 +22,14 @@ import { RelatedPages } from '@/components/wiki/RelatedPages';
 import { LocalGraphPanel } from '@/components/knowledge/local-graph';
 import { UnlinkedMentions } from '@/components/page/unlinked-mentions';
 import { PageHistory } from '@/components/page-history';
-import { BlockEditor } from '@/components/blocks/block-editor';
+import { BlockEditor, type SharedSaving } from '@/components/blocks/block-editor';
 import { PageReaderBody } from '@/components/database/page-reader-body';
 import {
   PageProperties,
   PageTitle,
   SaveConflictNotice,
   SaveStatus,
+  combinedSaveStatus,
 } from '@/components/page/page-editor-parts';
 import { PageIcon, PageIconPicker } from '@/components/page/page-icon';
 import { AddPageCoverButton, EditablePageCover, PageCover } from '@/components/page/page-cover';
@@ -647,12 +648,19 @@ function EditablePageBody({
   const showPage = (source: PageWithRevision) =>
     adoptFields(source, ['title', 'blocks', 'tags', 'folder', 'icon', 'cover']);
 
-  const { status, queue, flush, flushSaved, reset, conflict, loadLatest, keepMine } =
+  // Set while this browser holds the page's shared document: the collaboration server then saves
+  // the body, and autosave only the other fields. Two ways of saving one body would race, and
+  // after a restart the older one could make the server start the document over.
+  const [shared, setShared] = useState<SharedSaving | null>(null);
+  const sharedRef = useRef(shared);
+  sharedRef.current = shared;
+
+  const { status, queue, handOver, flush, flushSaved, reset, conflict, loadLatest, keepMine } =
     usePageAutosave(page.id, {
-      // Saves name the revision this editor loaded (WP1); with realtime collaboration on, the
-      // collaboration server saves the page itself and a client's base would always be stale.
+      // Saves name the revision this editor loaded (WP1); while the collaboration server saves
+      // the body, a client's base would always be stale.
       page,
-      guarded: !flags.FEATURE_COLLABORATION,
+      guarded: !shared,
       adopt: adoptFields,
       // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
       writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
@@ -668,7 +676,10 @@ function EditablePageBody({
   useEffect(() => onContentChange(content), [content, onContentChange]);
   useEffect(() => onBlocksChange(blocks), [blocks]);
   useEffect(() => {
-    flushEditsRef.current = flushSaved;
+    flushEditsRef.current = async () => {
+      const fieldsSaved = await flushSaved();
+      return (await (sharedRef.current?.flush() ?? true)) && fieldsSaved;
+    };
     return () => {
       flushEditsRef.current = async () => true;
     };
@@ -713,11 +724,21 @@ function EditablePageBody({
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void flush();
+        void sharedRef.current?.flush();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [flush]);
+
+  // Edits the shared document has not handed to the server are only in this tab
+  const unsavedHere = shared?.state === 'error';
+  useEffect(() => {
+    if (!unsavedHere) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [unsavedHere]);
 
   // Page cover (issue #134): saved like the icon, through autosave.
   const changeCover = (next: PageCoverValue | null) => {
@@ -734,7 +755,7 @@ function EditablePageBody({
       {breadcrumb(title, icon)}
       <header className="mb-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SaveStatus status={status} />
+          <SaveStatus status={shared ? combinedSaveStatus(status, shared.state) : status} />
         </div>
         {conflict && (
           <SaveConflictNotice
@@ -794,12 +815,16 @@ function EditablePageBody({
         <BlockEditor
           key={bodyEpoch}
           blocks={blocks}
-          onChange={(next) => {
+          onSharedSaving={(saving) => {
+            handOver('blocks', saving !== null);
+            setShared(saving);
+          }}
+          onChange={(next, inSharedDocument) => {
             if (emitterEpoch !== bodyEpochRef.current) return;
             if (jsonEqual(next, blocksRef.current)) return;
             blocksRef.current = next;
             setBlocks(next);
-            queue({ blocks: next });
+            if (!inSharedDocument) queue({ blocks: next });
           }}
           teamName={teamName}
           pageId={page.id}

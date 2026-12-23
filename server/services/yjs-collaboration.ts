@@ -32,10 +32,14 @@ import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page
  * - Safety guards: rate limiting + max clients/doc + strong validation
  */
 type PermissionLevel = 'owner' | 'editor' | 'commenter' | 'viewer';
-type SaveReason = 'debounce' | 'interval' | 'manual' | 'ttl' | 'eviction';
+type SaveReason = 'debounce' | 'interval' | 'manual' | 'ttl' | 'eviction' | 'shutdown';
 
 export type CollabConfig = {
   saveDebounceMs: number;
+  /** The longest an edit waits for a pause in typing before it is saved. */
+  saveMaxWaitMs?: number;
+  /** How long after a failed or throttled save the next attempt is made. */
+  saveRetryMs?: number;
   snapshotIntervalMs: number;
   docTtlMs: number;
   maxDocs: number;
@@ -56,6 +60,8 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 function getCollabConfig(): CollabConfig {
   const requireAuth = config.isProduction ? true : process.env.COLLAB_REQUIRE_AUTH !== '0';
   const saveDebounceMs = clampInt(process.env.COLLAB_SAVE_DEBOUNCE_MS, 3000, 500, 60000);
+  const saveMaxWaitMs = clampInt(process.env.COLLAB_SAVE_MAX_WAIT_MS, 10_000, 1000, 60_000);
+  const saveRetryMs = clampInt(process.env.COLLAB_SAVE_RETRY_MS, 5000, 100, 60_000);
   const snapshotIntervalMs = clampInt(
     process.env.COLLAB_SNAPSHOT_INTERVAL_MS,
     60000,
@@ -77,7 +83,7 @@ function getCollabConfig(): CollabConfig {
     10,
     2000
   );
-  const rateLimitSavesPerMin = clampInt(process.env.COLLAB_RATE_LIMIT_SAVES_PER_MIN, 6, 1, 60);
+  const rateLimitSavesPerMin = clampInt(process.env.COLLAB_RATE_LIMIT_SAVES_PER_MIN, 30, 1, 60);
   const maxUpdateBytes = clampInt(
     process.env.COLLAB_MAX_PAYLOAD_BYTES,
     512 * 1024,
@@ -91,6 +97,8 @@ function getCollabConfig(): CollabConfig {
   return {
     requireAuth,
     saveDebounceMs,
+    saveMaxWaitMs: Math.max(saveMaxWaitMs, saveDebounceMs),
+    saveRetryMs,
     snapshotIntervalMs: safeSnapshotIntervalMs,
     docTtlMs,
     maxDocs,
@@ -228,6 +236,12 @@ type DocState = {
   dirty: boolean;
   /** Counts the edits, so a save knows whether one arrived after it read the document. */
   edits: number;
+  /** The edits (by the same count) the page is known to hold. */
+  storedEdits: number;
+  /** When the oldest edit not yet saved was made. */
+  dirtySince?: number;
+  /** The save being written; the next one waits for it, so an older one never lands last. */
+  saving?: Promise<SaveOutcome>;
   /** Set once a save found the page no longer editable: nothing more is saved until a rejoin. */
   pageNotEditable?: boolean;
   updateListener: (update: Uint8Array, origin: any) => void;
@@ -381,6 +395,7 @@ export class YjsCollaborationManager {
       lastAccessAt: Date.now(),
       dirty: false,
       edits: 0,
+      storedEdits: 0,
       updateListener: (update: Uint8Array, origin: any) => {
         // Broadcast to all other clients in the room
         const originSocketId = typeof origin === 'string' ? origin : undefined;
@@ -541,6 +556,8 @@ export class YjsCollaborationManager {
     if (doc.clients.size === 0) {
       this.stopSnapshotTimer(doc);
       this.scheduleTtlUnload(doc);
+      // The last person has left: nothing more is coming that a save should wait for
+      if (doc.dirty) void this.saveDoc(documentId, 'debounce');
     }
   }
 
@@ -688,11 +705,29 @@ export class YjsCollaborationManager {
   }
 
   private scheduleDebouncedSave(doc: DocState): void {
+    // After a pause in typing, or once the oldest unsaved edit has waited long enough
+    const waited = Date.now() - (doc.dirtySince ?? Date.now());
+    const longest = Math.max(0, (this.cfg.saveMaxWaitMs ?? Infinity) - waited);
+    this.scheduleSave(doc, Math.min(this.cfg.saveDebounceMs, longest));
+  }
+
+  private scheduleSave(doc: DocState, delayMs: number): void {
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
     doc.debounceTimer = setTimeout(() => {
       doc.debounceTimer = undefined;
       void this.saveDoc(doc.documentId, 'debounce');
-    }, this.cfg.saveDebounceMs);
+    }, delayMs);
+  }
+
+  /** A save that was not made is owed: browsers do not send the page's body any other way. */
+  private retrySave(doc: DocState): void {
+    if (!doc.dirty || doc.pageNotEditable || this.docs.get(doc.documentId) !== doc) return;
+    if (!doc.debounceTimer) this.scheduleSave(doc, this.cfg.saveRetryMs ?? 5000);
+  }
+
+  /** Tells the document's clients up to which edit the page is stored. */
+  private announceStored(doc: DocState): void {
+    this.namespace.to(doc.documentId).emit('yjs:stored', { stored: doc.storedEdits });
   }
 
   private ensureSnapshotTimer(doc: DocState): void {
@@ -722,6 +757,7 @@ export class YjsCollaborationManager {
   markDirty(documentId: string): void {
     const doc = this.docs.get(documentId);
     if (!doc || doc.pageNotEditable) return;
+    if (!doc.dirty) doc.dirtySince = Date.now();
     doc.dirty = true;
     doc.edits += 1;
     doc.lastAccessAt = Date.now();
@@ -749,10 +785,12 @@ export class YjsCollaborationManager {
     for (const doc of docs) {
       seedBlocks(doc.ydoc, blocks, RELOAD_ORIGIN);
       doc.dirty = false;
+      doc.storedEdits = doc.edits;
       // Edits a disconnected client made to the blocks that were just replaced cannot merge into
       // the restored page: a new epoch makes such a client start over and tell its person.
       doc.epoch = randomUUID();
       this.namespace.to(doc.documentId).emit('yjs:epoch', { epoch: doc.epoch });
+      this.announceStored(doc);
       doc.pageNotEditable = false;
       // Stored at once, so that a restart right after keeps the new identity
       await this.storeState(pageId, Y.encodeStateAsUpdate(doc.ydoc), doc.epoch);
@@ -807,12 +845,31 @@ export class YjsCollaborationManager {
   async saveDoc(documentId: string, reason: SaveReason): Promise<SaveOutcome> {
     const doc = this.docs.get(documentId);
     if (!doc) return 'skipped';
+    const run = doc.saving
+      ? doc.saving.then(() => this.writeDoc(doc, reason))
+      : this.writeDoc(doc, reason);
+    doc.saving = run;
+    try {
+      return await run;
+    } finally {
+      if (doc.saving === run) doc.saving = undefined;
+    }
+  }
+
+  private async writeDoc(doc: DocState, reason: SaveReason): Promise<SaveOutcome> {
+    const { documentId } = doc;
+    if (this.docs.get(documentId) !== doc) return 'skipped';
     if (doc.pageNotEditable) return 'not-editable';
     if (!doc.dirty && reason !== 'manual') return 'skipped';
 
     // Per-doc save limiter to avoid excessive writes even if misconfigured.
-    if (!this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)) {
+    // The last chance to save is not limited.
+    if (
+      reason !== 'shutdown' &&
+      !this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)
+    ) {
       logger.warn('Throttled Yjs save (rate limit)', { documentId, reason });
+      this.retrySave(doc);
       return 'skipped';
     }
 
@@ -840,6 +897,9 @@ export class YjsCollaborationManager {
 
       // An edit that arrived during the save is not in it: the document stays to be saved
       if (doc.edits === edits) doc.dirty = false;
+      else doc.dirtySince = Date.now();
+      doc.storedEdits = Math.max(doc.storedEdits, edits);
+      this.announceStored(doc);
       doc.metrics.savesSucceeded += 1;
       doc.metrics.lastSaveAt = Date.now();
       doc.metrics.lastSaveReason = reason;
@@ -867,6 +927,7 @@ export class YjsCollaborationManager {
         error: error instanceof Error ? error.message : 'Unknown error',
         stack: error instanceof Error ? error.stack : undefined,
       });
+      this.retrySave(doc);
       return 'failed';
     }
   }
@@ -879,6 +940,14 @@ export class YjsCollaborationManager {
     // Best-effort final save if dirty before unloading.
     if (doc.dirty) {
       await this.saveDoc(documentId, reason);
+      // Someone may have joined during the save, or it was not made: the document holds what
+      // the page does not, so it stays and the save is tried again.
+      if (this.docs.get(documentId) !== doc || doc.clients.size > 0) return;
+      if (doc.dirty && !doc.pageNotEditable) {
+        this.retrySave(doc);
+        this.scheduleTtlUnload(doc);
+        return;
+      }
     }
 
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
@@ -898,10 +967,29 @@ export class YjsCollaborationManager {
       savesFailed: doc.metrics.savesFailed,
     });
   }
+
+  /** Before the process ends: takes no more edits and saves every document that has some. */
+  async close(): Promise<void> {
+    // The connections are closed, not the sockets: a browser told to disconnect by the server
+    // does not come back by itself, one that lost its connection does. All of them, whatever
+    // namespace they serve: one left open keeps the HTTP server from closing.
+    const connections = (this.namespace.server?.engine as any)?.clients ?? {};
+    for (const connection of Object.values<any>(connections)) connection.close();
+    await Promise.all(
+      Array.from(this.docs.values())
+        .filter((doc) => doc.dirty)
+        .map((doc) => this.saveDoc(doc.documentId, 'shutdown'))
+    );
+  }
 }
 
 // Exposed for diagnostics/testing
 let yjsManager: YjsCollaborationManager | null = null;
+
+/** Before the process ends (see YjsCollaborationManager.close). Does nothing when realtime is off. */
+export async function closeCollaborativeDocs(): Promise<void> {
+  await yjsManager?.close();
+}
 
 /** After a restore: push the restored blocks into any open collaborative document. */
 export async function reloadCollaborativeDocs(pageId: number): Promise<void> {
@@ -1063,6 +1151,8 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           epoch: docState.epoch,
           schema: YJS_SCHEMA_VERSION,
           userCount: yjsManager!.getUserCount(documentId),
+          edits: docState.edits,
+          stored: docState.storedEdits,
           permission: joinResult.permission,
           canEdit: joinResult.canEdit,
         });
@@ -1088,10 +1178,21 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     };
 
     // Receive updates from client
-    socket.on('yjs:update', async (data: { documentId: string; update: string }) => {
+    // Each numbered update is answered: taken (with the document's edit count, which `yjs:stored`
+    // later reaches) or not, so that a browser never takes an edit for saved that was dropped.
+    socket.on('yjs:update', async (data: { documentId: string; update: string; seq?: number }) => {
+      const answer = (result: {
+        taken: boolean;
+        tooLarge?: boolean;
+        edits?: number;
+        stored?: number;
+      }) => {
+        if (typeof data?.seq === 'number') socket.emit('yjs:ack', { seq: data.seq, ...result });
+      };
       try {
         if (!rate.allow(`${socket.id}:update`, cfg.rateLimitUpdatesPerSec)) {
           logger.warn('Rate-limited Yjs update', { socketId: socket.id });
+          answer({ taken: false });
           return;
         }
 
@@ -1137,6 +1238,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
             message: 'Update payload too large',
             code: 'PAYLOAD_TOO_LARGE',
           });
+          answer({ taken: false, tooLarge: true });
           return;
         }
         const updateBuffer = Buffer.from(update, 'base64');
@@ -1145,9 +1247,11 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
             message: 'Update payload too large',
             code: 'PAYLOAD_TOO_LARGE',
           });
+          answer({ taken: false, tooLarge: true });
           return;
         }
         Y.applyUpdate(doc.ydoc, updateBuffer, socket.id); // Use socket.id as origin
+        answer({ taken: true, edits: doc.edits, stored: doc.storedEdits });
 
         logger.debug('Applied Yjs update', {
           documentId,

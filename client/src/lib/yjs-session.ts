@@ -23,12 +23,26 @@ import {
   blockMaps,
   changesSince,
   createUndoManager,
+  deleteBlock,
+  insertBlock,
   readBlocks,
+  setBlockIndent,
+  updateBlock,
   type OfflineChanges,
 } from '@shared/yjs-blocks';
+import { blockIndent } from '@shared/block-tree';
 import { emitTextChange } from './collab-text';
 
 export type { OfflineChanges };
+
+/**
+ * Where this browser's edits are: `saving` until the page itself holds them, `error` while they
+ * exist only here (no connection, or refused), `idle` when it has made none.
+ */
+export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+
+/** How long after a dropped update the session joins again (the join sends what was dropped). */
+const REJOIN_DELAY_MS = 1000;
 
 export interface SessionOptions {
   documentId: string;
@@ -42,6 +56,13 @@ export interface SessionOptions {
     userCount?: number;
   }) => void;
   onOfflineChanges?: (changes: OfflineChanges) => void;
+  onSaveState?: (state: SaveState) => void;
+  /**
+   * What was typed before the first document arrived: the blocks as the page was opened and as
+   * they are now. It is merged into the document, or handed back where someone else changed the
+   * same block.
+   */
+  earlyEdits?: () => { from: Block[]; to: Block[] } | null;
   onError?: (message: string, code?: string) => void;
   onLog?: (message: string, detail?: unknown) => void;
   /** IME composition: server updates are held back while this says true, until `release()`. */
@@ -72,6 +93,9 @@ interface InitPayload {
   schema?: number;
   userCount: number;
   canEdit?: boolean;
+  /** The document's edit count, and up to which of them the page is stored. */
+  edits?: number;
+  stored?: number;
 }
 
 export class YjsSession {
@@ -92,6 +116,18 @@ export class YjsSession {
   // Server updates held back while a person is composing text
   private held: Uint8Array[] = [];
 
+  // Saving (see SaveState). Updates are numbered; the server answers each with the document's edit
+  // count and says up to which count the page is stored.
+  saveState: SaveState = 'idle';
+  private sent = 0;
+  private answered = 0;
+  private needed = 0;
+  private stored = 0;
+  private edited = false;
+  // Edits made here that no connection has carried yet
+  private unsent = false;
+  private rejoinTimer: ReturnType<typeof setTimeout> | undefined;
+
   constructor(
     private socket: Socket,
     private options: SessionOptions
@@ -103,6 +139,8 @@ export class YjsSession {
     socket.on('yjs:rights', this.onRights);
     socket.on('yjs:update', this.onServerUpdate);
     socket.on('yjs:error', this.onServerError);
+    socket.on('yjs:ack', this.onAck);
+    socket.on('yjs:stored', this.onStored);
     // Already connected when the session starts: the event has passed
     if (socket.connected) this.onConnect();
   }
@@ -120,6 +158,9 @@ export class YjsSession {
     s.off('yjs:rights', this.onRights);
     s.off('yjs:update', this.onServerUpdate);
     s.off('yjs:error', this.onServerError);
+    s.off('yjs:ack', this.onAck);
+    s.off('yjs:stored', this.onStored);
+    if (this.rejoinTimer) clearTimeout(this.rejoinTimer);
     this.detachDoc?.();
     this.doc?.destroy();
     this.doc = null;
@@ -167,6 +208,118 @@ export class YjsSession {
     for (const bytes of pending) this.applyFromServer(bytes);
   }
 
+  private updateSaveState() {
+    let next: SaveState = this.edited ? 'saved' : 'idle';
+    if (this.refused || this.unsent) next = 'error';
+    else if (this.answered < this.sent || this.needed > this.stored) next = 'saving';
+    // Without the server nothing changes about what is stored, and what is on its way may be lost
+    if (!this.synced && next === 'saving') next = 'error';
+    if (next === this.saveState) return;
+    this.saveState = next;
+    this.options.onSaveState?.(next);
+  }
+
+  private send(update: Uint8Array) {
+    this.sent += 1;
+    this.socket.emit('yjs:update', {
+      documentId: this.options.documentId,
+      update: bytesToBase64(update),
+      seq: this.sent,
+    });
+  }
+
+  private onAck = (data: {
+    seq: number;
+    taken: boolean;
+    tooLarge?: boolean;
+    edits?: number;
+    stored?: number;
+  }) => {
+    if (!data.taken) {
+      // The server dropped it. Joining again sends what it lacks; an edit it can never take is
+      // refused like any other: the session starts over and hands it back.
+      if (data.tooLarge && this.doc) this.refused ??= readBlocks(this.doc);
+      this.updateSaveState();
+      if (this.rejoinTimer) return;
+      this.rejoinTimer = setTimeout(() => {
+        this.rejoinTimer = undefined;
+        if (this.socket.connected) this.join();
+      }, REJOIN_DELAY_MS);
+      return;
+    }
+    this.answered = Math.max(this.answered, data.seq);
+    this.needed = Math.max(this.needed, data.edits ?? 0);
+    this.stored = Math.max(this.stored, data.stored ?? 0);
+    this.updateSaveState();
+  };
+
+  private onStored = (data: { stored: number }) => {
+    this.stored = Math.max(this.stored, data.stored);
+    this.updateSaveState();
+  };
+
+  /**
+   * Stores the page now, with everything typed so far (also by others), and says whether the page
+   * holds it.
+   */
+  flushSaved(timeoutMs = 10_000): Promise<boolean> {
+    if (!this.doc || !this.synced || !this.canEdit)
+      return Promise.resolve(this.saveState !== 'error');
+    return new Promise((resolve) => {
+      const done = (ok: boolean) => {
+        clearTimeout(timer);
+        this.socket.off('yjs:saved', onSaved);
+        this.socket.off('disconnect', onLost);
+        resolve(ok && this.saveState !== 'error' && this.saveState !== 'saving');
+      };
+      const onSaved = (data: { success: boolean }) => done(data.success);
+      const onLost = () => done(false);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      this.socket.on('yjs:saved', onSaved);
+      this.socket.on('disconnect', onLost);
+      // Updates and this request arrive in order, so the save has everything sent before it
+      this.socket.emit('yjs:save', {
+        documentId: this.options.documentId,
+        pageId: this.options.pageId,
+      });
+    });
+  }
+
+  /** Merges what was typed before the document arrived (see `earlyEdits`). */
+  private mergeEarly({ from, to }: { from: Block[]; to: Block[] }): OfflineChanges | null {
+    const doc = this.doc!;
+    if (!changesSince(from, to)) return null;
+    const before = new Map(from.map((block) => [block.id, block]));
+    const kept = new Set(to.map((block) => block.id));
+    const now = () => new Map(readBlocks(doc).map((block) => [block.id, block]));
+    const lost: Block[] = [];
+    const same = (a: Block, b: Block) => changesSince([a], [b]) === null;
+    doc.transact(() => {
+      to.forEach((block, index) => {
+        const old = before.get(block.id);
+        const current = now().get(block.id);
+        if (current ? same(current, block) : old && same(old, block)) return;
+        if (current && old && same(current, old)) {
+          updateBlock(doc, block.id, {
+            type: block.type,
+            content: block.content,
+            properties: block.properties,
+          });
+          setBlockIndent(doc, block.id, blockIndent(block));
+        } else if (!current && !old) {
+          const ids = Array.from(now().keys());
+          const above = index > 0 ? ids.indexOf(to[index - 1].id) : -1;
+          insertBlock(doc, index > 0 && above < 0 ? ids.length : above + 1, block);
+        } else if (!old || !same(old, block)) lost.push(block);
+      });
+      for (const block of from) {
+        const current = now().get(block.id);
+        if (!kept.has(block.id) && current && same(current, block)) deleteBlock(doc, block.id);
+      }
+    }, LOCAL_ORIGIN);
+    return lost.length > 0 ? changesSince(from, lost) : null;
+  }
+
   private status(extra: { userCount?: number } = {}) {
     this.options.onStatus?.({
       connected: this.socket.connected,
@@ -203,6 +356,7 @@ export class YjsSession {
     if (this.doc && this.synced) this.baseline = readBlocks(this.doc);
     this.synced = false;
     this.held = [];
+    this.updateSaveState();
     this.status();
   };
 
@@ -216,6 +370,13 @@ export class YjsSession {
       const bytes = base64ToBytes(data.stateVector);
       this.canEdit = data.canEdit !== false;
 
+      // What was on its way before this join is in the document or in `missing` below. The server's
+      // count may be a new one; edits it holds and has not stored yet count as ours to wait for.
+      this.answered = this.sent;
+      this.stored = data.stored ?? 0;
+      this.needed = this.edited ? (data.edits ?? 0) : 0;
+
+      const early = this.doc === null ? (this.options.earlyEdits?.() ?? null) : null;
       const sameDocument = this.doc !== null && this.epoch === data.epoch;
       // Refused by the server earlier, or made offline and refused by this answer
       const holdsRefused =
@@ -233,12 +394,7 @@ export class YjsSession {
           data.serverStateVector ? base64ToBytes(data.serverStateVector) : undefined
         );
         // An update with nothing in it is two bytes long
-        if (missing.byteLength > 2 && this.canEdit) {
-          this.socket.emit('yjs:update', {
-            documentId: this.options.documentId,
-            update: bytesToBase64(missing),
-          });
-        }
+        if (missing.byteLength > 2 && this.canEdit) this.send(missing);
       } else {
         // First join, a rebuilt document, or refused edits: start from a fresh one.
         let lost: OfflineChanges | null = null;
@@ -261,8 +417,14 @@ export class YjsSession {
       }
       this.epoch = data.epoch;
       this.refused = null;
+      this.unsent = false;
       this.synced = true;
+      if (early && this.canEdit) {
+        const lost = this.mergeEarly(early);
+        if (lost) this.options.onOfflineChanges?.({ ...lost, removed: 0 });
+      }
       this.baseline = readBlocks(this.doc!);
+      this.updateSaveState();
       this.status({ userCount: data.userCount });
       this.options.onLog?.('Document initialized', {
         documentId: this.options.documentId,
@@ -318,7 +480,8 @@ export class YjsSession {
       data.code === 'PAGE_NOT_EDITABLE'
     ) {
       this.canEdit = false;
-      if (this.doc) this.refused ??= readBlocks(this.doc);
+      if (this.doc && this.edited) this.refused ??= readBlocks(this.doc);
+      this.updateSaveState();
     }
     this.options.onError?.(data.message, data.code);
   };
@@ -331,11 +494,11 @@ export class YjsSession {
     const onUpdate = (update: Uint8Array, origin: unknown) => {
       // What came from the server is not sent back. What is made while not in step with the
       // server is sent in one piece when the next `yjs:init` arrives.
-      if (origin === 'server' || !this.synced || !this.socket.connected) return;
-      this.socket.emit('yjs:update', {
-        documentId: this.options.documentId,
-        update: bytesToBase64(update),
-      });
+      if (origin === 'server') return;
+      this.edited = true;
+      if (this.synced && this.socket.connected) this.send(update);
+      else this.unsent = true;
+      this.updateSaveState();
     };
 
     // The text changes of a block reach its input before the page is rendered again (the input

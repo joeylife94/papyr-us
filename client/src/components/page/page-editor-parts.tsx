@@ -3,6 +3,7 @@ import { AlertCircle, AlertTriangle, Check, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { readPageCover, type PageCover } from '@shared/schema';
+import type { SaveState } from '@/lib/yjs-session';
 import type { AutosaveStatus, PageField, PageWithRevision } from '@/hooks/usePageAutosave';
 
 interface PageTitleProps {
@@ -82,31 +83,49 @@ export function PageTitle({
   );
 }
 
-export function SaveStatus({ status }: { status: AutosaveStatus }) {
+/** `offline`: edits exist only in this browser and are saved when the connection returns. */
+export type PageSaveStatus = AutosaveStatus | 'offline';
+
+/**
+ * One status for a page whose body the shared document saves (`shared`) and whose other fields
+ * autosave does: whichever is furthest from being saved.
+ */
+export function combinedSaveStatus(fields: AutosaveStatus, shared: SaveState): PageSaveStatus {
+  if (fields === 'conflict' || fields === 'error') return fields;
+  if (shared === 'error') return 'offline';
+  if (shared === 'saving') return 'saving';
+  return fields === 'idle' ? shared : fields;
+}
+
+export function SaveStatus({ status }: { status: PageSaveStatus }) {
   const label =
-    status === 'saving'
-      ? '저장 중…'
-      : status === 'pending'
-        ? '저장 대기 중'
-        : status === 'saved'
-          ? '저장됨'
-          : status === 'error'
-            ? '저장 실패 · 다시 시도 중'
-            : status === 'conflict'
-              ? '저장되지 않음 · 다른 곳에서 바뀜'
-              : '';
+    status === 'offline'
+      ? '연결 끊김 · 다시 연결되면 저장됩니다'
+      : status === 'saving'
+        ? '저장 중…'
+        : status === 'pending'
+          ? '저장 대기 중'
+          : status === 'saved'
+            ? '저장됨'
+            : status === 'error'
+              ? '저장 실패 · 다시 시도 중'
+              : status === 'conflict'
+                ? '저장되지 않음 · 다른 곳에서 바뀜'
+                : '';
   return (
     <span
       role="status"
       aria-live="polite"
       className={cn(
         'inline-flex min-h-6 items-center gap-1.5 font-mono text-xs',
-        status === 'error' || status === 'conflict' ? 'text-destructive' : 'text-muted-foreground'
+        status === 'error' || status === 'conflict' || status === 'offline'
+          ? 'text-destructive'
+          : 'text-muted-foreground'
       )}
     >
       {status === 'saving' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
       {status === 'saved' && <Check className="h-3.5 w-3.5 text-highlight" aria-hidden="true" />}
-      {(status === 'error' || status === 'conflict') && (
+      {(status === 'error' || status === 'conflict' || status === 'offline') && (
         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
       )}
       {label}

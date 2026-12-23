@@ -168,9 +168,16 @@ setupSecurity(app);
     }, 10_000);
     forceTimer.unref(); // Don't keep process alive just for this timer
 
+    // Open pages are saved by this process only: store them first. Closing their sockets also lets
+    // the HTTP server close instead of waiting for the forced exit.
+    const documentsSaved = import('./services/yjs-collaboration.js')
+      .then(({ closeCollaborativeDocs }) => closeCollaborativeDocs())
+      .catch((err) => log(`[SHUTDOWN] Saving open pages: ${(err as Error).message}`, 'error'));
+
     httpServer.close(async () => {
       log('[SHUTDOWN] HTTP server closed.');
       try {
+        await documentsSaved;
         await closeRedisConnections();
         log('[SHUTDOWN] Redis connections closed.');
         await storage.pool.end();

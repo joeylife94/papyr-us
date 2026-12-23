@@ -11,7 +11,12 @@ import {
   type BlockPatch,
 } from '@shared/yjs-blocks';
 import { isComposing, watchComposition } from '@/lib/collab-text';
-import { YjsSession, type OfflineChanges } from '@/lib/yjs-session';
+import {
+  YjsSession,
+  type OfflineChanges,
+  type SaveState,
+  type SessionOptions,
+} from '@/lib/yjs-session';
 import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
 import type { SubtreeMove } from '@/lib/block-order';
 import { normalizeBlockTree } from '@shared/block-tree';
@@ -36,6 +41,8 @@ interface YjsCollaborationOptions {
   onError?: (error: string) => void;
   /** The server started a new incarnation of the document and edits made offline were not applied. */
   onOfflineChanges?: (changes: OfflineChanges) => void;
+  /** What was typed before the first document arrived (see YjsSession). */
+  earlyEdits?: SessionOptions['earlyEdits'];
 }
 
 interface YjsCollaborationState {
@@ -45,6 +52,8 @@ interface YjsCollaborationState {
   isSynced: boolean;
   /** A shared document exists in this browser (it stays after a disconnect, edits go to it). */
   hasDocument: boolean;
+  /** Where this browser's edits are (see YjsSession). */
+  saveState: SaveState;
   users: User[];
 }
 
@@ -89,12 +98,14 @@ export function useYjsCollaboration({
   onUserCountChange,
   onError,
   onOfflineChanges,
+  earlyEdits,
 }: YjsCollaborationOptions) {
   const [state, setState] = useState<YjsCollaborationState>({
     isConnected: false,
     userCount: 0,
     isSynced: false,
     hasDocument: false,
+    saveState: 'idle',
     users: [],
   });
 
@@ -111,6 +122,7 @@ export function useYjsCollaboration({
     onUserCountChange,
     onError,
     onOfflineChanges,
+    earlyEdits,
   });
   callbacksRef.current = {
     onBlocksChange,
@@ -118,6 +130,7 @@ export function useYjsCollaboration({
     onUserCountChange,
     onError,
     onOfflineChanges,
+    earlyEdits,
   };
 
   const documentId = `page-${pageId}`;
@@ -135,7 +148,14 @@ export function useYjsCollaboration({
         !prev.hasDocument &&
         prev.users.length === 0
           ? prev
-          : { isConnected: false, userCount: 0, isSynced: false, hasDocument: false, users: [] }
+          : {
+              isConnected: false,
+              userCount: 0,
+              isSynced: false,
+              hasDocument: false,
+              saveState: 'idle',
+              users: [],
+            }
       );
       return;
     }
@@ -215,6 +235,8 @@ export function useYjsCollaboration({
         if (userCount !== undefined) callbacksRef.current.onUserCountChange?.(userCount);
       },
       onOfflineChanges: (changes) => callbacksRef.current.onOfflineChanges?.(changes),
+      onSaveState: (saveState) => setState((prev) => ({ ...prev, saveState })),
+      earlyEdits: () => callbacksRef.current.earlyEdits?.() ?? null,
       onError: (message) => {
         console.error('[Yjs] Server error:', message);
         callbacksRef.current.onError?.(message);
@@ -337,31 +359,11 @@ export function useYjsCollaboration({
     }
   }, []);
 
-  // Manual save to database
-  const saveToDatabase = useCallback(() => {
-    const socket = socketRef.current;
-    if (!socket) return Promise.reject(new Error('Not connected'));
-
-    return new Promise<void>((resolve, reject) => {
-      const SAVE_TIMEOUT_MS = 15_000;
-      const timeout = setTimeout(() => {
-        socket.off('yjs:saved', handler);
-        reject(new Error('Save timed out after 15s'));
-      }, SAVE_TIMEOUT_MS);
-
-      const handler = (data: { success: boolean; error?: string }) => {
-        clearTimeout(timeout);
-        if (data.success) {
-          resolve();
-        } else {
-          reject(new Error(data.error || 'Save failed'));
-        }
-      };
-
-      socket.emit('yjs:save', { documentId, pageId });
-      socket.once('yjs:saved', handler);
-    });
-  }, [documentId, pageId]);
+  // Store the page now, with everything typed so far; false when it could not be
+  const flushSaved = useCallback(
+    () => sessionRef.current?.flushSaved() ?? Promise.resolve(true),
+    []
+  );
 
   return {
     ...state,
@@ -371,6 +373,6 @@ export function useYjsCollaboration({
     moveBlocks,
     editTree,
     updateCursor,
-    saveToDatabase,
+    flushSaved,
   };
 }

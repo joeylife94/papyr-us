@@ -188,6 +188,7 @@ export class AutosaveController {
   private known: FieldRevisions | undefined;
   private pending: AutosavePatch = {};
   private hasPending = false;
+  private elsewhere = new Set<PageField>();
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private maxTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -261,6 +262,35 @@ export class AutosaveController {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => void this.send(false), IDLE_DELAY_MS);
     if (!this.maxTimer) this.maxTimer = setTimeout(() => void this.send(false), MAX_WAIT_MS);
+  }
+
+  /**
+   * Hands the saving of `field` to something else (the shared document saves the body), or takes
+   * it back. While handed over it is never sent from here, also not when a save that was already
+   * on its way fails or is refused.
+   */
+  handOver(field: PageField, elsewhere: boolean) {
+    if (!elsewhere) {
+      this.elsewhere.delete(field);
+      return;
+    }
+    this.elsewhere.add(field);
+    if (!this.hasPending || !this.settlePending()) return;
+    this.clearTimers();
+    if (!this.inFlight) this.set({ status: this.snapshot.savedAt ? 'saved' : 'idle' });
+  }
+
+  /** Takes the fields saved elsewhere out of what is pending; true when nothing is left. */
+  private settlePending(): boolean {
+    this.pending = this.withoutElsewhere(this.pending);
+    this.hasPending = Object.keys(this.pending).length > 0;
+    return !this.hasPending;
+  }
+
+  private withoutElsewhere(patch: AutosavePatch): AutosavePatch {
+    const own = { ...patch };
+    for (const field of this.elsewhere) delete own[field];
+    return own;
   }
 
   flush() {
@@ -345,7 +375,10 @@ export class AutosaveController {
     } catch {
       // Put the failed edits back under any newer ones so a retry sends both.
       this.pending = { ...body, ...this.pending };
-      this.hasPending = true;
+      if (this.settlePending()) {
+        this.set({ status: this.snapshot.savedAt ? 'saved' : 'idle' });
+        return;
+      }
       this.set({ status: 'error' });
       // Retry on its own, so the last edits are saved even if the user stops typing.
       if (this.mounted) {
@@ -385,7 +418,7 @@ export class AutosaveController {
   }
 
   private refused(body: AutosavePatch, page: PageWithRevision, currentRevision: string) {
-    const merged: AutosavePatch = { ...body, ...this.pending };
+    const merged = this.withoutElsewhere({ ...body, ...this.pending });
     this.failures = 0;
     this.clearTimers();
     const decision = decideRefusal({
