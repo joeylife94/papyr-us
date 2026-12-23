@@ -106,8 +106,12 @@ describe('Team Management API', () => {
   it('TC-TEAM-004: should verify team password successfully', async () => {
     (storage.verifyTeamPassword as vi.Mock).mockResolvedValue(true);
     const payload = { teamName: 'core-devs', password: 'password123' };
+    const token = jwt.sign({ id: 7, email: 'member@example.com' }, config.jwtSecret);
 
-    const response = await request(app).post('/api/teams/verify').send(payload);
+    const response = await request(app)
+      .post('/api/teams/verify')
+      .set('Authorization', `Bearer ${token}`)
+      .send(payload);
 
     expect(response.status).toBe(200);
     expect(response.body.isValid).toBe(true);
@@ -116,8 +120,12 @@ describe('Team Management API', () => {
   it('TC-TEAM-005: should fail to verify incorrect team password', async () => {
     (storage.verifyTeamPassword as vi.Mock).mockResolvedValue(false);
     const payload = { teamName: 'core-devs', password: 'wrongpassword' };
+    const token = jwt.sign({ id: 7, email: 'member@example.com' }, config.jwtSecret);
 
-    const response = await request(app).post('/api/teams/verify').send(payload);
+    const response = await request(app)
+      .post('/api/teams/verify')
+      .set('Authorization', `Bearer ${token}`)
+      .send(payload);
 
     expect(response.status).toBe(200);
     expect(response.body.isValid).toBe(false);

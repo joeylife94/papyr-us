@@ -139,14 +139,14 @@
 
 ## 팀 (Teams)
 
-| Method | Endpoint            | Auth        | Description      |
-| ------ | ------------------- | ----------- | ---------------- |
-| GET    | `/api/teams`        | Optional    | 팀 목록          |
-| GET    | `/api/teams/:id`    | Optional    | 팀 상세          |
-| POST   | `/api/teams`        | Conditional | 팀 생성          |
-| PUT    | `/api/teams/:id`    | Conditional | 팀 수정          |
-| DELETE | `/api/teams/:id`    | Admin       | 팀 삭제          |
-| POST   | `/api/teams/verify` | -           | 팀 비밀번호 검증 |
+| Method | Endpoint            | Auth        | Description                         |
+| ------ | ------------------- | ----------- | ----------------------------------- |
+| GET    | `/api/teams`        | Optional    | 팀 목록                             |
+| GET    | `/api/teams/:id`    | Optional    | 팀 상세                             |
+| POST   | `/api/teams`        | Conditional | 팀 생성                             |
+| PUT    | `/api/teams/:id`    | Conditional | 팀 수정                             |
+| DELETE | `/api/teams/:id`    | Admin       | 팀 삭제                             |
+| POST   | `/api/teams/verify` | Required    | 팀 비밀번호 검증 (계정당 분당 10회) |
 
 ---
 
