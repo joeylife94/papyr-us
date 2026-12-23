@@ -244,15 +244,29 @@ test.describe('Comments on a block, resolve and reopen', () => {
       await textareaC.press('ControlOrMeta+a');
       await textareaC.press('Backspace');
       await expect(textareaC).toHaveValue('');
-      const saved = ownerPage.waitForResponse(
-        (res) =>
-          new URL(res.url()).pathname === `/api/pages/${pageId}/autosave` &&
-          res.status() === 200 &&
-          !(res.request().postData() ?? '').includes('blk-c')
-      );
+      // With realtime collaboration on, the realtime server saves the body and the browser sends
+      // no save of it: the stored blocks are polled instead.
+      const realtime = (await (await owner.ctx.get('/api/features')).json()).FEATURE_COLLABORATION;
+      const saved = realtime
+        ? null
+        : ownerPage.waitForResponse(
+            (res) =>
+              new URL(res.url()).pathname === `/api/pages/${pageId}/autosave` &&
+              res.status() === 200 &&
+              !(res.request().postData() ?? '').includes('blk-c')
+          );
       await textareaC.press('Backspace');
       await expect(rowC).toHaveCount(0);
       await saved;
+      await expect
+        .poll(
+          async () => {
+            const stored = await (await owner.ctx.get(`/api/pages/${pageId}`)).json();
+            return (stored.blocks as Array<{ id: string }>).map((block) => block.id);
+          },
+          { timeout: 30_000 }
+        )
+        .not.toContain('blk-c');
 
       await readerPage.reload();
       await readerPage.getByTestId('thread-filter-all').click();
