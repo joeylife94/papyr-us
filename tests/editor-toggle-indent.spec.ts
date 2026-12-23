@@ -23,13 +23,23 @@ import {
 
 const SHOTS = process.env.WP11_SHOTS_DIR;
 
-const waitForAutosave = (page: Page, pageId: number) =>
-  page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === `/api/pages/${pageId}/autosave` &&
-      response.request().method() === 'PUT' &&
-      response.ok()
-  );
+/**
+ * Resolves once this browser's next autosave has been answered. With realtime collaboration on
+ * the body is saved by the realtime server, so there is nothing of the browser's to wait for and
+ * the stored blocks are polled instead.
+ */
+const waitForAutosave = async (page: Page, pageId: number) => {
+  const flags = await (await page.request.get('/api/features')).json();
+  if (flags.FEATURE_COLLABORATION) return { done: Promise.resolve() };
+  return {
+    done: page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === `/api/pages/${pageId}/autosave` &&
+        response.request().method() === 'PUT' &&
+        response.ok()
+    ),
+  };
+};
 
 const block = (
   stamp: number,
@@ -198,20 +208,22 @@ test.describe('toggle blocks and indentation', () => {
       // Enter at the summary of a collapsed toggle adds a block after the toggle's blocks.
       await rows.first().getByTestId('toggle-disclosure').click();
       await rows.first().locator('textarea').click();
-      const saved = waitForAutosave(page, pageId);
+      const saved = await waitForAutosave(page, pageId);
       await page.keyboard.press('Enter');
       await page.keyboard.type('sibling');
       await expect
         .poll(async () => shape(await rowsOf(page)))
         .toEqual(['0:Summary line', '0:sibling', '0:after the toggle']);
-      await saved;
-      expect(await storedShape(api, pageId)).toEqual([
-        '0:Summary line',
-        '1:child one',
-        '1:child two',
-        '0:sibling',
-        '0:after the toggle',
-      ]);
+      await saved.done;
+      await expect
+        .poll(async () => storedShape(api, pageId), { timeout: 30_000 })
+        .toEqual([
+          '0:Summary line',
+          '1:child one',
+          '1:child two',
+          '0:sibling',
+          '0:after the toggle',
+        ]);
     } finally {
       await api.delete(`/api/pages/${pageId}`).catch(() => {});
       await api.dispose();
@@ -286,12 +298,12 @@ test.describe('toggle blocks and indentation', () => {
         .toEqual(['0:A', '0:B', '1:C', '1:D', '0:E', '1:F', '0:code']);
 
       // Tab on B again moves the same group back under A.
-      const saved = waitForAutosave(page, pageId);
+      const saved = await waitForAutosave(page, pageId);
       await page.keyboard.press('Tab');
       await expect
         .poll(async () => shape(await rowsOf(page)))
         .toEqual(['0:A', '1:B', '2:C', '2:D', '0:E', '1:F', '0:code']);
-      await saved;
+      await saved.done;
       await expect
         .poll(async () => storedShape(api, pageId), { timeout: 30_000 })
         .toEqual(['0:A', '1:B', '2:C', '2:D', '0:E', '1:F', '0:code']);
@@ -306,10 +318,10 @@ test.describe('toggle blocks and indentation', () => {
 
       // Code keeps Tab as text (two spaces in the code): the block does not indent.
       await field(6).click();
-      const codeSaved = waitForAutosave(page, pageId);
+      const codeSaved = await waitForAutosave(page, pageId);
       await page.keyboard.press('Tab');
       await expect.poll(async () => (await field(6).inputValue()).length).toBe(6);
-      await codeSaved;
+      await codeSaved.done;
       expect(await rowIndent(6)).toBe('0');
       const codeText = await field(6).inputValue();
 
@@ -354,35 +366,35 @@ test.describe('toggle blocks and indentation', () => {
       await expect(rows).toHaveCount(5);
 
       // Alt+Down on the toggle takes c1 and c2 with it, below P.
-      let saved = waitForAutosave(page, pageId);
+      let saved = await waitForAutosave(page, pageId);
       await rows.first().locator('textarea').click();
       await page.keyboard.press('Alt+ArrowDown');
       await expect
         .poll(async () => shape(await rowsOf(page)))
         .toEqual(['0:P', '0:T', '1:c1', '1:c2', '0:Q']);
       await expect(rows.nth(1).locator('textarea')).toBeFocused();
-      await saved;
+      await saved.done;
 
       // Alt+Up on Q goes above the toggle, which keeps its nested blocks.
       await rows.nth(4).locator('textarea').click();
-      saved = waitForAutosave(page, pageId);
+      saved = await waitForAutosave(page, pageId);
       await page.keyboard.press('Alt+ArrowUp');
       await expect
         .poll(async () => shape(await rowsOf(page)))
         .toEqual(['0:P', '0:Q', '0:T', '1:c1', '1:c2']);
-      await saved;
+      await saved.done;
 
       // Collapse the toggle; its drag handle (keyboard mode) moves it above P with c1 and c2.
       await rows.nth(2).getByTestId('toggle-disclosure').click();
       await expect.poll(async () => shape(await rowsOf(page))).toEqual(['0:P', '0:Q', '0:T']);
-      saved = waitForAutosave(page, pageId);
+      saved = await waitForAutosave(page, pageId);
       await rows.nth(2).getByTestId('block-drag-handle').focus();
       await page.keyboard.press('Space');
       await page.keyboard.press('ArrowUp');
       await page.keyboard.press('ArrowUp');
       await page.keyboard.press('Space');
       await expect.poll(async () => shape(await rowsOf(page))).toEqual(['0:T', '0:P', '0:Q']);
-      await saved;
+      await saved.done;
       await expect
         .poll(async () => storedShape(api, pageId), { timeout: 30_000 })
         .toEqual(['0:T', '1:c1', '1:c2', '0:P', '0:Q']);
@@ -471,10 +483,10 @@ test.describe('toggle blocks and indentation', () => {
       await page.keyboard.press('Control+[');
       await page.keyboard.press('Control+[');
       await expect(status).toHaveText('더 내어쓸 수 없습니다');
-      const saved = waitForAutosave(page, pageId);
+      const saved = await waitForAutosave(page, pageId);
       await page.keyboard.press('Alt+ArrowDown');
       await expect(status).toHaveText('블록을 3번째 위치로 옮겼습니다 (3개 중)');
-      await saved;
+      await saved.done;
     } finally {
       await api.delete(`/api/pages/${pageId}`).catch(() => {});
       await api.dispose();
