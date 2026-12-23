@@ -221,7 +221,7 @@ test.describe('Realtime collaboration follows current team membership', () => {
       const documentId = `page-${pageId}`;
       for (const socket of [firstYjs, secondYjs]) {
         const init = next(socket, 'yjs:init');
-        socket.emit('yjs:join', { documentId, pageId });
+        socket.emit('yjs:join', { documentId, pageId, schema: YJS_SCHEMA_VERSION });
         expect(await init, 'yjs:init').toMatchObject({ canEdit: true });
       }
       for (const socket of [firstCollab, secondCollab]) {
