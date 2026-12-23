@@ -102,6 +102,9 @@ function getCollabConfig(): CollabConfig {
   };
 }
 
+/** The longest an edit waits for the debounced save while further edits keep arriving. */
+const SAVE_MAX_WAIT_MS = 10_000;
+
 /** Transaction origin for server-side reloads: broadcast to clients, but not a new edit to save. */
 const RELOAD_ORIGIN = 'papyrus:reload-from-db';
 
@@ -232,6 +235,8 @@ type DocState = {
   pageNotEditable?: boolean;
   updateListener: (update: Uint8Array, origin: any) => void;
   debounceTimer?: NodeJS.Timeout;
+  /** When the first edit the pending debounced save waits on arrived. */
+  debounceSince?: number;
   snapshotTimer?: NodeJS.Timeout;
   ttlTimer?: NodeJS.Timeout;
   metrics: DocMetrics;
@@ -689,10 +694,13 @@ export class YjsCollaborationManager {
 
   private scheduleDebouncedSave(doc: DocState): void {
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
+    else doc.debounceSince = Date.now();
+    const latest = (doc.debounceSince ?? Date.now()) + SAVE_MAX_WAIT_MS;
+    const delay = Math.max(0, Math.min(this.cfg.saveDebounceMs, latest - Date.now()));
     doc.debounceTimer = setTimeout(() => {
       doc.debounceTimer = undefined;
       void this.saveDoc(doc.documentId, 'debounce');
-    }, this.cfg.saveDebounceMs);
+    }, delay);
   }
 
   private ensureSnapshotTimer(doc: DocState): void {
@@ -847,6 +855,8 @@ export class YjsCollaborationManager {
 
       // A reload during the save has already stored the document as it now is
       if (doc.epoch === epoch) await this.storeState(doc.pageId, state, epoch);
+      // The stored page changed: editors refresh what they show of page lists and links
+      this.namespace.to(documentId).emit('yjs:stored');
 
       logger.info('Saved Yjs document snapshot to database', {
         documentId,
@@ -1088,79 +1098,85 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     };
 
     // Receive updates from client
-    socket.on('yjs:update', async (data: { documentId: string; update: string }) => {
-      try {
-        if (!rate.allow(`${socket.id}:update`, cfg.rateLimitUpdatesPerSec)) {
-          logger.warn('Rate-limited Yjs update', { socketId: socket.id });
-          return;
-        }
+    // `received` tells the sender its update is in the server's document
+    type Received = (() => void) | undefined;
+    socket.on(
+      'yjs:update',
+      async (data: { documentId: string; update: string }, ack?: Received) => {
+        try {
+          if (!rate.allow(`${socket.id}:update`, cfg.rateLimitUpdatesPerSec)) {
+            logger.warn('Rate-limited Yjs update', { socketId: socket.id });
+            return;
+          }
 
-        const { documentId, update } = data;
+          const { documentId, update } = data;
 
-        if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) {
-          socket.emit('yjs:error', {
-            message: 'Not joined to this document',
-            code: 'NOT_JOINED',
-          });
-          return;
-        }
+          if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) {
+            socket.emit('yjs:error', {
+              message: 'Not joined to this document',
+              code: 'NOT_JOINED',
+            });
+            return;
+          }
 
-        // ===== PERMISSION CHECK =====
-        // Only allow updates from users with edit permission
-        if (!yjsManager!.canEditIn(socket, documentId)) {
-          logger.warn('Blocked Yjs update from user without edit permission', {
-            socketId: socket.id,
+          // ===== PERMISSION CHECK =====
+          // Only allow updates from users with edit permission
+          if (!yjsManager!.canEditIn(socket, documentId)) {
+            logger.warn('Blocked Yjs update from user without edit permission', {
+              socketId: socket.id,
+              documentId,
+              userId: socket.data.userId,
+              permission: socket.data.userPermission,
+            });
+            socket.emit('yjs:error', {
+              message: 'You do not have permission to edit this page.',
+              code: 'EDIT_PERMISSION_REQUIRED',
+            });
+            return;
+          }
+          // ===== END PERMISSION CHECK =====
+
+          const doc = yjsManager!.getDoc(documentId);
+          if (!doc) {
+            socket.emit('yjs:error', { message: 'Document not loaded', code: 'DOC_NOT_LOADED' });
+            return;
+          }
+
+          // Apply update to Yjs document
+          if (
+            typeof update !== 'string' ||
+            update.length > Math.ceil((cfg.maxUpdateBytes * 4) / 3) + 4
+          ) {
+            socket.emit('yjs:error', {
+              message: 'Update payload too large',
+              code: 'PAYLOAD_TOO_LARGE',
+            });
+            return;
+          }
+          const updateBuffer = Buffer.from(update, 'base64');
+          if (updateBuffer.byteLength > cfg.maxUpdateBytes) {
+            socket.emit('yjs:error', {
+              message: 'Update payload too large',
+              code: 'PAYLOAD_TOO_LARGE',
+            });
+            return;
+          }
+          Y.applyUpdate(doc.ydoc, updateBuffer, socket.id); // Use socket.id as origin
+          if (typeof ack === 'function') ack();
+
+          logger.debug('Applied Yjs update', {
             documentId,
+            socketId: socket.id,
             userId: socket.data.userId,
-            permission: socket.data.userPermission,
+            updateSize: updateBuffer.length,
           });
-          socket.emit('yjs:error', {
-            message: 'You do not have permission to edit this page.',
-            code: 'EDIT_PERMISSION_REQUIRED',
+        } catch (error) {
+          logger.error('Error applying Yjs update:', {
+            error: error instanceof Error ? error.message : 'Unknown error',
           });
-          return;
         }
-        // ===== END PERMISSION CHECK =====
-
-        const doc = yjsManager!.getDoc(documentId);
-        if (!doc) {
-          socket.emit('yjs:error', { message: 'Document not loaded', code: 'DOC_NOT_LOADED' });
-          return;
-        }
-
-        // Apply update to Yjs document
-        if (
-          typeof update !== 'string' ||
-          update.length > Math.ceil((cfg.maxUpdateBytes * 4) / 3) + 4
-        ) {
-          socket.emit('yjs:error', {
-            message: 'Update payload too large',
-            code: 'PAYLOAD_TOO_LARGE',
-          });
-          return;
-        }
-        const updateBuffer = Buffer.from(update, 'base64');
-        if (updateBuffer.byteLength > cfg.maxUpdateBytes) {
-          socket.emit('yjs:error', {
-            message: 'Update payload too large',
-            code: 'PAYLOAD_TOO_LARGE',
-          });
-          return;
-        }
-        Y.applyUpdate(doc.ydoc, updateBuffer, socket.id); // Use socket.id as origin
-
-        logger.debug('Applied Yjs update', {
-          documentId,
-          socketId: socket.id,
-          userId: socket.data.userId,
-          updateSize: updateBuffer.length,
-        });
-      } catch (error) {
-        logger.error('Error applying Yjs update:', {
-          error: error instanceof Error ? error.message : 'Unknown error',
-        });
       }
-    });
+    );
 
     // Handle awareness (cursor positions, user presence)
     socket.on('yjs:awareness', (data: { documentId: string; awarenessUpdate: string }) => {

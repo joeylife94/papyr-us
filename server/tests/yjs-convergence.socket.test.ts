@@ -698,3 +698,23 @@ describe("a socket's right to edit belongs to the page it joined", () => {
     untouched();
   });
 });
+
+it('the server says it received an update, and that it stored the document', async () => {
+  resetPage([block('r1', 'start')]);
+  const client = await join();
+  let stored = 0;
+  client.socket.on('yjs:stored', () => (stored += 1));
+
+  updateBlock(client.session.doc!, 'r1', { content: 'start, typed' });
+  expect(client.session.hasUnreceived).toBe(true);
+  await waitFor(
+    () => client.session.hasUnreceived,
+    (unreceived) => !unreceived
+  );
+  await client.session.save();
+  expect(page.blocks[0].content).toBe('start, typed');
+  await waitFor(
+    () => stored,
+    (times) => times === 1
+  );
+});
