@@ -4,7 +4,7 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '1.09'
+version: '1.10'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v1.09**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.10**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -946,3 +946,43 @@ Put the previous app image back and leave the schema as it is; if the data itsel
 ### Exact Next Action
 
 Deploy to the Firebat host after the owner approves it; then fix the two limits above.
+
+## 25. Realtime Documents Keep Their Identity (2026-12-23)
+
+### Changed
+
+Owner decision O2 (2026-11-22): the encoded Yjs state is stored per page in PostgreSQL; `blocks` and `content` stay the read model and are saved on every realtime save as before. Nothing but the realtime server reads the stored state, it never decides access and it is never sent outside a realtime document.
+
+| Area          | What exists now                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Store         | `page_yjs_states` (`page_id` key, cascade on permanent delete; `state`, `epoch`, `updated_at`); migration `0033` (idempotent; down drops the table, which only removes a cache)                                                                                                                                                                                                                                                                                                                                         |
+| Save          | every realtime save and every freshly seeded document stores its state and epoch; a state over the realtime limit is not stored and any older row is removed; a failed store never fails the page save                                                                                                                                                                                                                                                                                                                  |
+| Load          | a stored state is used, with its epoch, only if its blocks equal the stored page's blocks (both normalised), it holds nothing but the block structure (no other root types, no pending updates, no block outside the order, valid ids, plain text) and it is compact (at most half the limit and at most 8 × a fresh seed + 64 KiB); otherwise it is replaced by a fresh seed with a new epoch. Any writer that changed the blocks (REST save, import, migration) therefore starts documents over without being touched |
+| Restore       | a trash, page or version restore removes the stored row in the same transaction; a loaded document is reloaded and its row rewritten                                                                                                                                                                                                                                                                                                                                                                                    |
+| One document  | concurrent first joins share one creation (the §24 limit is closed)                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Refused edits | a browser holding edits the server refused, or offline edits it can no longer save, starts over and hands them back even on the same epoch (closes an older gap where they could merge while the document stayed loaded)                                                                                                                                                                                                                                                                                                |
+
+Process: one developer package against a brief, lead decisions on the restore, creation and in-flight-save cases, one independent review (one blocker: refused edits merging on a same-epoch rejoin; mutation runs on every rule; both deploy orders by execution) and one round of review fixes, re-run.
+
+### Actually Executed
+
+Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt before browser runs):
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 2906 tests **PASS**; unit — 1188 tests **PASS**; Layer 4 — 634 tests **PASS**;
+- new: `server/tests/yjs-page-state.socket.test.ts` (31 tests over real Socket.IO: restart, REST write in between, oversize, restore while loaded and unloaded, concurrent first joins, edit during a save, crafted states, refused edits) — 13 failed on the previous head; `tests/unit/yjs-session.test.ts` (refused-edit rule); `tests/integration-layer4/page-yjs-states.test.ts` (table, cascade, upsert, migration up/down, push-first order);
+- browser with `FEATURE_COLLABORATION=true`: `collaboration-sync`, `yjs-collaboration`, `security-collab-access-revocation`, `editor-toggle-indent` — **PASS**;
+- `0033` by execution: prepare first, push first, fresh install, down and up twice.
+
+### Not Verified
+
+- a real process restart in a browser (Playwright owns the server process; the socket tests rebuild the document instead);
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- The browser still saves blocks through REST while a realtime session is synced, so during active typing the stored state can trail the page; a restart then starts documents over, as before.
+- A page whose fresh state is over half the realtime limit never keeps its identity across a rebuild.
+- The hand-back of refused edits compares with what the person last saw, so it can also list blocks others changed meanwhile.
+- Older, unchanged: `unloadDoc` does not re-check for a join during its final save; a realtime save landing right after a version restore can overwrite it; a viewer can join a trashed page while its document is loaded.
+- Documents are still held in one process (no cross-process sharing).
