@@ -1,7 +1,16 @@
 import type * as Y from 'yjs';
 import type { Block } from '@shared/schema';
 import { blockIndent, normalizeBlockTree } from '@shared/block-tree';
-import { LOCAL_ORIGIN, moveBlocks, readBlocks, setBlockIndent } from '@shared/yjs-blocks';
+import {
+  LOCAL_ORIGIN,
+  deleteBlock,
+  insertBlock,
+  moveBlocks,
+  readBlocks,
+  setBlockIndent,
+  updateBlock,
+  visibleBlockIds,
+} from '@shared/yjs-blocks';
 import { movedSubtree, type SubtreeMove } from './block-order';
 
 /**
@@ -46,4 +55,21 @@ export function moveBlockRange(doc: Y.Doc, move: SubtreeMove): boolean {
     for (const block of moved) setBlockIndent(doc, block.id, blockIndent(block));
   }, LOCAL_ORIGIN);
   return true;
+}
+
+/**
+ * Makes the document read as `next`, block by block in one transaction: blocks that stay keep
+ * their identity, so their text is edited rather than replaced.
+ */
+export function writeBlocks(doc: Y.Doc, next: Block[]): void {
+  const wanted = new Set(next.map((block) => block.id));
+  doc.transact(() => {
+    for (const id of visibleBlockIds(doc)) if (!wanted.has(id)) deleteBlock(doc, id);
+    next.forEach((block, at) => {
+      const { id, order: _order, indent: _indent, parentId: _parent, ...patch } = block;
+      if (!updateBlock(doc, id, patch)) insertBlock(doc, at, block);
+      else if (visibleBlockIds(doc)[at] !== id) moveBlocks(doc, [id], at);
+      setBlockIndent(doc, id, blockIndent(block));
+    });
+  }, LOCAL_ORIGIN);
 }

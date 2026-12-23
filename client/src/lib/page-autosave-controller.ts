@@ -201,12 +201,16 @@ export class AutosaveController {
     carried: PageField[];
   } | null = null;
   private mounted = true;
+  // A realtime document saves the body: a body save that fails here is not sent again
+  private bodyElsewhere = false;
+  private readonly loadedRevision: string | undefined;
   private inFlight: Promise<void> | null = null;
 
   constructor(options: AutosaveOptions) {
     this.pageId = options.pageId;
     this.guarded = options.guarded ?? true;
     this.base = options.page?.revision;
+    this.loadedRevision = options.page?.revision;
     this.known = options.page?.fieldRevisions;
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   }
@@ -242,6 +246,7 @@ export class AutosaveController {
 
   /** Merge an edit into the pending patch and schedule a save. */
   queue(patch: AutosavePatch) {
+    if (patch.blocks !== undefined) this.bodyElsewhere = false;
     this.pending = { ...this.pending, ...patch };
     this.hasPending = true;
     const open = this.snapshot.conflict;
@@ -265,6 +270,43 @@ export class AutosaveController {
 
   flush() {
     return this.send(false);
+  }
+
+  /**
+   * A realtime document now saves the body. What is pending of it is sent once, now; a failure
+   * does not send it again, because the document holds it.
+   */
+  releaseBody() {
+    this.bodyElsewhere = true;
+    return this.send(false);
+  }
+
+  /** Drop the unsent body: something else decides what the stored body becomes. */
+  discardBody() {
+    delete this.pending.blocks;
+    this.hasPending = Object.keys(this.pending).length > 0;
+    if (!this.hasPending) {
+      this.clearTimers();
+      if (this.snapshot.status === 'pending') this.set({ status: 'idle' });
+    }
+  }
+
+  /**
+   * Keep a body the realtime server did not confirm storing. It is written only if the page still
+   * is as the editor opened it; otherwise the server refuses and keeps the text as a version.
+   */
+  async keepBody(blocks: Block[]) {
+    if (!this.loadedRevision) return;
+    try {
+      await this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ blocks, baseRevision: this.loadedRevision }),
+        credentials: 'include',
+      });
+    } catch {
+      // Nothing more can be done from here.
+    }
   }
 
   /**
@@ -345,7 +387,12 @@ export class AutosaveController {
     } catch {
       // Put the failed edits back under any newer ones so a retry sends both.
       this.pending = { ...body, ...this.pending };
-      this.hasPending = true;
+      if (this.bodyElsewhere) delete this.pending.blocks;
+      this.hasPending = Object.keys(this.pending).length > 0;
+      if (!this.hasPending) {
+        this.set({ status: 'idle' });
+        return;
+      }
       this.set({ status: 'error' });
       // Retry on its own, so the last edits are saved even if the user stops typing.
       if (this.mounted) {

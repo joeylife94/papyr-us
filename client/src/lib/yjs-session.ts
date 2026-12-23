@@ -13,6 +13,9 @@
  * Edits the server refused are never merged, whatever the epoch: a session that holds them (or
  * whose edits made offline meet an answer without the right to edit) starts over from the
  * server's document and hands their text back the same way.
+ *
+ * While the session holds a document, that document is how the page body is saved. A refused join
+ * ends it: the document is dropped (`onDropped`) and the body is saved over REST again.
  */
 import * as Y from 'yjs';
 import type { Socket } from 'socket.io-client';
@@ -27,6 +30,20 @@ import {
   type OfflineChanges,
 } from '@shared/yjs-blocks';
 import { emitTextChange } from './collab-text';
+import { sameBody, type RestBody } from './body-handover';
+import { writeBlocks } from './yjs-block-ops';
+
+/** Errors that refuse the join itself: no document can be had on this page as things are. */
+const JOIN_REFUSALS = new Set([
+  'AUTH_REQUIRED',
+  'PERMISSION_DENIED',
+  'CLIENT_OUTDATED',
+  'DOCUMENT_TOO_LARGE',
+  'PAGE_NOT_FOUND',
+  'PAGE_MISMATCH',
+  'INVALID_DOCUMENT_ID',
+]);
+const SAVE_TIMEOUT_MS = 15_000;
 
 export type { OfflineChanges };
 
@@ -39,8 +56,19 @@ export interface SessionOptions {
     connected: boolean;
     synced: boolean;
     hasDocument: boolean;
+    canEdit: boolean;
     userCount?: number;
   }) => void;
+  /**
+   * The session is about to get a document while holding none: the body edits the person made
+   * over REST, if any, to be carried into it.
+   */
+  takeOver?: () => RestBody | null;
+  /**
+   * The document was dropped for good (the join was refused). `unsaved` is what was changed in it
+   * since it was last in step with the server.
+   */
+  onDropped?: (unsaved: OfflineChanges | null) => void;
   onOfflineChanges?: (changes: OfflineChanges) => void;
   onError?: (message: string, code?: string) => void;
   onLog?: (message: string, detail?: unknown) => void;
@@ -91,6 +119,12 @@ export class YjsSession {
   private refused: Block[] | null = null;
   // Server updates held back while a person is composing text
   private held: Uint8Array[] = [];
+  // A join has been sent and not answered
+  private joining = false;
+  // Whether the person changed the document at all
+  private edited = false;
+  // Saves run one at a time: the server's answer does not say which request it is for
+  private saving: Promise<void> = Promise.resolve();
 
   constructor(
     private socket: Socket,
@@ -172,6 +206,7 @@ export class YjsSession {
       connected: this.socket.connected,
       synced: this.synced,
       hasDocument: this.doc !== null,
+      canEdit: this.canEdit,
       ...extra,
     });
   }
@@ -187,7 +222,53 @@ export class YjsSession {
     this.join();
   };
 
+  /** Asks the server to store the document now; resolves once it answers that it has. */
+  save(timeoutMs = SAVE_TIMEOUT_MS): Promise<void> {
+    const run = this.saving.catch(() => undefined).then(() => this.requestSave(timeoutMs));
+    this.saving = run;
+    return run;
+  }
+
+  private requestSave(timeoutMs: number): Promise<void> {
+    // What was changed while out of step with the server has not been sent: nothing to store yet
+    if (!this.doc || !this.synced || !this.socket.connected || !this.canEdit) {
+      return Promise.reject(new Error('Not connected'));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const done = (error?: Error) => {
+        clearTimeout(timeout);
+        this.socket.off('yjs:saved', onSaved);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onSaved = (data: { success: boolean; error?: string }) =>
+        done(data.success ? undefined : new Error(data.error || 'Save failed'));
+      const timeout = setTimeout(() => done(new Error('Save timed out')), timeoutMs);
+      this.socket.on('yjs:saved', onSaved);
+      this.socket.emit('yjs:save', {
+        documentId: this.options.documentId,
+        pageId: this.options.pageId,
+      });
+    });
+  }
+
+  /**
+   * The page is being left: one save of what the person changed. Resolves with the blocks when
+   * the server did not confirm it, so that they can be kept another way, else with null.
+   */
+  async leave(timeoutMs = 5000): Promise<Block[] | null> {
+    if (!this.doc || !this.edited) return null;
+    const blocks = readBlocks(this.doc);
+    try {
+      await this.save(timeoutMs);
+      return null;
+    } catch {
+      return blocks;
+    }
+  }
+
   private join() {
+    this.joining = true;
     this.socket.emit('yjs:join', {
       documentId: this.options.documentId,
       pageId: this.options.pageId,
@@ -202,6 +283,7 @@ export class YjsSession {
     // edits made so far would count as the server's and never be handed over.
     if (this.doc && this.synced) this.baseline = readBlocks(this.doc);
     this.synced = false;
+    this.joining = false;
     this.held = [];
     this.status();
   };
@@ -213,6 +295,9 @@ export class YjsSession {
         return;
       }
       this.held = [];
+      this.joining = false;
+      // Taken before the server's state shows on the page in place of what the person has
+      const restBody = this.doc ? null : (this.options.takeOver?.() ?? null);
       const bytes = base64ToBytes(data.stateVector);
       this.canEdit = data.canEdit !== false;
 
@@ -262,6 +347,7 @@ export class YjsSession {
       this.epoch = data.epoch;
       this.refused = null;
       this.synced = true;
+      if (restBody) this.carryOver(restBody);
       this.baseline = readBlocks(this.doc!);
       this.status({ userCount: data.userCount });
       this.options.onLog?.('Document initialized', {
@@ -274,6 +360,40 @@ export class YjsSession {
     }
   };
 
+  /**
+   * The person typed before there was a document. If the server's document reads as the page did
+   * at some point of that typing, nobody else changed it and it takes what the person has now.
+   * Otherwise both changed: nothing is overwritten and the person's text is handed back.
+   */
+  private carryOver({ seen, mine }: RestBody) {
+    const theirs = readBlocks(this.doc!);
+    if (sameBody(theirs, mine)) return;
+    if (this.canEdit && (theirs.length === 0 || seen.some((body) => sameBody(theirs, body)))) {
+      writeBlocks(this.doc!, mine);
+      return;
+    }
+    const changes = changesSince(seen[0], mine);
+    if (changes) this.options.onOfflineChanges?.(changes);
+  }
+
+  private dropDocument() {
+    if (!this.doc) return;
+    const current = this.refused ?? readBlocks(this.doc);
+    const unsaved = this.baseline ? changesSince(this.baseline, current) : null;
+    this.detachDoc?.();
+    this.detachDoc = null;
+    this.doc.destroy();
+    this.doc = null;
+    this.synced = false;
+    this.epoch = null;
+    this.baseline = null;
+    this.refused = null;
+    this.edited = false;
+    this.held = [];
+    this.status();
+    this.options.onDropped?.(unsaved);
+  }
+
   // The server replaced the document's contents (a version restore): same document, new epoch
   private onEpoch = (data: { epoch?: string }) => {
     // Without the right to edit, this document may hold edits the server refused, so it is no
@@ -285,7 +405,10 @@ export class YjsSession {
   // The server decided this person's right to edit again (access changed, or the page came back
   // from the trash).
   private onRights = (data: { canEdit?: boolean }) => {
-    if (data?.canEdit === false) this.canEdit = false;
+    if (data?.canEdit === false) {
+      this.canEdit = false;
+      this.status();
+    }
     // Edits the server refused may be in this document, and what follows them would not apply
     // there: joining again brings the two into step, or starts from the server's new document.
     else if (data?.canEdit === true && !this.canEdit && this.socket.connected) this.join();
@@ -319,8 +442,15 @@ export class YjsSession {
     ) {
       this.canEdit = false;
       if (this.doc) this.refused ??= readBlocks(this.doc);
+      this.status();
     }
     this.options.onError?.(data.message, data.code);
+    // An error without a code answers a join that failed; the session does not try again until
+    // the next connection.
+    if (data.code ? JOIN_REFUSALS.has(data.code) : this.joining) {
+      this.joining = false;
+      this.dropDocument();
+    }
   };
 
   private attach(doc: Y.Doc): () => void {
@@ -331,7 +461,9 @@ export class YjsSession {
     const onUpdate = (update: Uint8Array, origin: unknown) => {
       // What came from the server is not sent back. What is made while not in step with the
       // server is sent in one piece when the next `yjs:init` arrives.
-      if (origin === 'server' || !this.synced || !this.socket.connected) return;
+      if (origin === 'server') return;
+      this.edited = true;
+      if (!this.synced || !this.socket.connected) return;
       this.socket.emit('yjs:update', {
         documentId: this.options.documentId,
         update: bytesToBase64(update),
