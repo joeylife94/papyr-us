@@ -103,6 +103,9 @@ test('P7 review package: workspace, editing and reading, history and restore, th
   });
   expect(teamResponse.status()).toBe(201);
   const team = await teamResponse.json();
+  // Members of a new team can edit its pages; this proof shows the read-only view of a member.
+  const settingOff = await api.put(`/api/teams/${team.id}`, { data: { membersCanEdit: false } });
+  expect(settingOff.status()).toBe(200);
   const admit = await api.post(`/api/teams/${team.id}/memberships`, {
     data: { email: member.email },
   });

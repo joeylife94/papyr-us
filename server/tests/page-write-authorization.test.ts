@@ -185,15 +185,15 @@ describe('Bulk page operations need the single-page level on every listed page',
       .set(as(EDITOR))
       .send({ pageIds: [PAGE_A], addTags: ['t1'] });
     expect(ok.status).toBe(200);
-    expect(storage.updateWikiPage).toHaveBeenCalledWith(PAGE_A, { tags: ['t0', 't1'] });
+    expect(storage.mergePageTags).toHaveBeenCalledWith(PAGE_A, { add: ['t1'], remove: undefined });
 
-    storage.updateWikiPage.mockClear();
+    storage.mergePageTags.mockClear();
     const denied = await request(app)
       .post('/api/pages/bulk/tags')
       .set(as(EDITOR))
       .send({ pageIds: [PAGE_A, PAGE_B], addTags: ['t1'] });
     expect(denied.status).toBe(403);
-    expect(storage.updateWikiPage).not.toHaveBeenCalled();
+    expect(storage.mergePageTags).not.toHaveBeenCalled();
   });
 
   it('deletes pages only when the caller owns every one of them', async () => {
@@ -355,15 +355,58 @@ describe('Trash listing is the caller’s', () => {
 
     const all = await request(app).get('/api/trash').set(as(EDITOR));
     expect(all.status).toBe(200);
-    expect(all.body).toEqual([{ id: PAGE_A, title: 'Plan' }]);
+    // An editor can list the page but does not hold the owner right that restore needs
+    expect(all.body).toEqual([{ id: PAGE_A, title: 'Plan', canRestore: false }]);
     expect(storage.getPageViewer).toHaveBeenCalledWith(EDITOR.id);
     expect(storage.getTrashPages).toHaveBeenCalledWith(viewer, undefined);
 
     await request(app).get(`/api/trash?teamId=${TEAM_A}`).set(as(EDITOR));
     expect(storage.getTrashPages).toHaveBeenLastCalledWith(viewer, TEAM_A);
-    // A malformed team id lists the whole (still filtered) trash instead of querying team NaN.
-    await request(app).get('/api/trash?teamId=abc').set(as(EDITOR));
-    expect(storage.getTrashPages).toHaveBeenLastCalledWith(viewer, undefined);
+    // A malformed team id is refused instead of being ignored.
+    storage.getTrashPages.mockClear();
+    const malformed = await request(app).get('/api/trash?teamId=abc').set(as(EDITOR));
+    expect([malformed.status, malformed.body]).toEqual([400, { error: 'Invalid team ID' }]);
+    expect(storage.getTrashPages).not.toHaveBeenCalled();
+  });
+});
+
+describe('Trash listing says which rows the caller may restore or delete forever', () => {
+  const row = (id: number) => ({ id, title: `Page ${id}`, slug: `page-${id}`, teamId: TEAM_A });
+
+  beforeEach(() => {
+    storage.getPageViewer.mockResolvedValue({ userId: 0, email: '', teamIds: [] });
+  });
+
+  it('marks a row canRestore only where the caller holds the owner right on that page', async () => {
+    storage.getTrashPages.mockResolvedValue([row(PAGE_A), row(PAGE_B)]);
+
+    const owner = await request(app).get('/api/trash').set(as(OWNER));
+    expect(owner.status).toBe(200);
+    expect(owner.body.map((r: any) => [r.id, r.canRestore])).toEqual([
+      [PAGE_A, true],
+      [PAGE_B, false],
+    ]);
+    expect(storage.checkPagePermission).toHaveBeenCalledWith(OWNER.id, PAGE_A, 'owner');
+
+    const editor = await request(app).get('/api/trash').set(as(EDITOR));
+    expect(editor.body.map((r: any) => [r.id, r.canRestore])).toEqual([
+      [PAGE_A, false],
+      [PAGE_B, false],
+    ]);
+  });
+
+  it('adds nothing but the flag: the rows are exactly those the listing returned', async () => {
+    storage.getTrashPages.mockResolvedValue([row(PAGE_A)]);
+    const res = await request(app).get('/api/trash').set(as(OWNER));
+    expect(res.body).toEqual([{ ...row(PAGE_A), canRestore: true }]);
+  });
+
+  it('answers 500 without rows when an owner check fails, instead of guessing a flag', async () => {
+    storage.getTrashPages.mockResolvedValue([row(PAGE_A)]);
+    storage.checkPagePermission.mockRejectedValue(new Error('db down'));
+    const res = await request(app).get('/api/trash').set(as(OWNER));
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: 'Failed to fetch trash' });
   });
 });
 
@@ -424,10 +467,10 @@ describe('In-place editing endpoints (issue #103 E1/E2) use the single-page leve
   it('reports edit rights to editors and owners, and nothing to callers who cannot view', async () => {
     const editor = await request(app).get(`/api/pages/${PAGE_A}/access`).set(as(EDITOR));
     expect(editor.status).toBe(200);
-    expect(editor.body).toEqual({ canEdit: true });
+    expect(editor.body).toEqual({ canEdit: true, canComment: true });
 
     const owner = await request(app).get(`/api/pages/${PAGE_A}/access`).set(as(OWNER));
-    expect(owner.body).toEqual({ canEdit: true });
+    expect(owner.body).toEqual({ canEdit: true, canComment: true });
 
     const outsider = await request(app).get(`/api/pages/${PAGE_A}/access`).set(as(OUTSIDER));
     expect(outsider.status).toBe(403);

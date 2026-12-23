@@ -184,8 +184,11 @@ export const blockSchema = z.object({
   content: z.string().default(''),
   properties: z.record(z.string(), z.any()).default({}),
   order: z.number(),
+  // Nesting in the flat list (shared/block-tree.ts): `indent` is the depth (absent means 0) and
+  // `parentId` the nearest preceding block one level up; the server recomputes `parentId`.
+  indent: z.number().int().min(0).max(8).optional(),
   parentId: z.string().optional(),
-  children: z.array(z.string()).default([]), // child block IDs
+  children: z.array(z.string()).default([]), // not used: nesting is `indent` + `parentId`
 });
 
 export type Block = z.infer<typeof blockSchema>;
@@ -220,6 +223,12 @@ export const wikiPages = pgTable(
     organizationId: integer('organization_id')
       .notNull()
       .references(() => organizations.id, { onDelete: 'restrict' }),
+    // The account that created the page, set by the server; null for pages created by automation
+    // or seeds, and for older pages whose creator cannot be established. Provenance only: it
+    // grants no access (drizzle/0027_add_page_creator.sql).
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
   },
   (table) => [
     foreignKey({
@@ -228,6 +237,7 @@ export const wikiPages = pgTable(
       foreignColumns: [teams.id, teams.organizationId],
     }),
     index('idx_wiki_pages_organization_id').on(table.organizationId),
+    index('idx_wiki_pages_created_by_user_id').on(table.createdByUserId),
   ]
 );
 
@@ -242,6 +252,8 @@ export const insertWikiPageSchema = wikiPageInsertColumns
     position: true,
     // Decided by the server from the page's team or creator, never by the client (issue #124 X1).
     organizationId: true,
+    // Set by the server from the session, never by the client (WP0b).
+    createdByUserId: true,
   })
   .extend({
     icon: pageIconSchema.nullable().optional(),
@@ -259,7 +271,13 @@ export const insertWikiPageSchema = wikiPageInsertColumns
 
 export const updateWikiPageSchema = insertWikiPageSchema.partial();
 
+// The body of a request that creates a page. The author is the creating account's name, recorded
+// by the server, so an `author` in the body is dropped (not refused: the editor still sends one).
+export const createPageRequestSchema = insertWikiPageSchema.omit({ author: true });
+
 export type InsertWikiPage = z.infer<typeof insertWikiPageSchema>;
+/** A page to create: the author and the creator are recorded by the server (see PageCreator). */
+export type NewPage = Omit<InsertWikiPage, 'author'>;
 export type UpdateWikiPage = z.infer<typeof updateWikiPageSchema>;
 export type WikiPage = typeof wikiPages.$inferSelect;
 
@@ -390,19 +408,34 @@ export const comments = pgTable('comments', {
   parentId: integer('parent_id'), // For nested replies - will be handled as foreign key later
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  // Block anchor and resolved state (WP15). Only a top-level comment carries either; a reply
+  // belongs to its thread's. Existing comments have none of them: page-level and open. The
+  // excerpt is taken from the stored block by the server, never from the client.
+  blockId: text('block_id'),
+  blockExcerpt: text('block_excerpt'),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  resolvedByUserId: integer('resolved_by_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
 });
 
+// Resolved state is set only by the resolve and reopen routes, never by a create or an edit body.
 export const insertCommentSchema = createInsertSchema(comments).omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  resolvedAt: true,
+  resolvedByUserId: true,
 });
 
 // Update schema strips identity fields — author / authorUserId are server-derived
-// and must not be client-editable on normal update paths.
+// and must not be client-editable on normal update paths. An edit changes the text only: a
+// comment stays on its page and in its thread (pageId / parentId), and a thread's block anchor
+// is fixed when it is created.
 export const updateCommentSchema = insertCommentSchema
   .partial()
-  .omit({ author: true, authorUserId: true });
+  .omit({ author: true, authorUserId: true, pageId: true, parentId: true })
+  .omit({ blockId: true, blockExcerpt: true });
 
 export type InsertComment = z.infer<typeof insertCommentSchema>;
 export type UpdateComment = z.infer<typeof updateCommentSchema>;
@@ -420,6 +453,8 @@ export const organizations = pgTable('organizations', {
   slug: text('slug').notNull().unique(),
   name: text('name').notNull(),
   isActive: boolean('is_active').notNull().default(true),
+  // Off for organizations created through the admin API; 0024 turned it on for organizations that existed before.
+  aiEnabled: boolean('ai_enabled').notNull().default(false),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 });
@@ -437,6 +472,8 @@ export const organizationMembers = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     role: text('role').notNull().default('member'), // 'owner', 'admin', 'member'
+    // AI use is granted per member (#124 X1c): a member may use AI only while this is true and the organization has AI on.
+    aiAllowed: boolean('ai_allowed').notNull().default(false),
     createdAt: timestamp('created_at').notNull().defaultNow(),
   },
   (table) => [uniqueIndex('organization_members_user_id_unique').on(table.userId)]
@@ -444,7 +481,43 @@ export const organizationMembers = pgTable(
 
 export type OrganizationMember = typeof organizationMembers.$inferSelect;
 
-/** The organization existing data and new sign-ups join until signup policies arrive (X1d). */
+// Organization invitations (issue #124 X1d, drizzle/0029_add_organization_invitations.sql). The
+// token is a credential: only its SHA-256 is stored. An invitation is pending until it is
+// accepted, revoked or past expires_at; none of those deletes the row.
+export const invitationRoles = ['member', 'admin'] as const;
+export type InvitationRole = (typeof invitationRoles)[number];
+
+export const organizationInvitations = pgTable(
+  'organization_invitations',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    // Lower-cased. Null: a link anyone holding it may use once.
+    email: text('email'),
+    role: text('role').notNull().default('member'), // 'member' or 'admin', never 'owner'
+    tokenHash: text('token_hash').notNull(),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    expiresAt: timestamp('expires_at').notNull(),
+    acceptedAt: timestamp('accepted_at'),
+    acceptedByUserId: integer('accepted_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    revokedAt: timestamp('revoked_at'),
+  },
+  (table) => [
+    uniqueIndex('organization_invitations_token_hash_unique').on(table.tokenHash),
+    index('idx_organization_invitations_organization_id').on(table.organizationId),
+  ]
+);
+
+export type OrganizationInvitation = typeof organizationInvitations.$inferSelect;
+
+/** The organization existing data and new sign-ups join when no invitation or sign-up policy says otherwise (X1d). */
 export const DEFAULT_ORGANIZATION_SLUG = 'default';
 
 // Teams schema
@@ -460,6 +533,11 @@ export const teams = pgTable(
     color: text('color'), // Tailwind color class
     isActive: boolean('is_active').notNull().default(true),
     order: integer('order').notNull().default(0),
+    // Whether a plain member of the team edits the team's pages (WP7). The column's own default
+    // is off, so a row that is written without it, and every team that existed when the column
+    // was added, keeps members as viewers whatever order a deploy runs its steps in. A team is
+    // created with the setting on by DBStorage.createTeam and createTeamWithOwner.
+    membersCanEdit: boolean('members_can_edit').notNull().default(false),
     // Set by the server from the creator's organization (issue #124 X1); never changes.
     organizationId: integer('organization_id')
       .notNull()
@@ -535,6 +613,18 @@ export const teamMembers = pgTable('team_members', {
 
 export type TeamMember = typeof teamMembers.$inferSelect;
 
+/**
+ * The team_members rows that drizzle/0028_convert_roster_team_access.sql created from directory
+ * (`members`) rows, so that its down file removes exactly those and nothing an owner added or
+ * changed since. A row goes when its membership row goes.
+ */
+export const teamRosterConversions = pgTable('team_roster_conversions', {
+  teamMemberId: integer('team_member_id')
+    .primaryKey()
+    .references(() => teamMembers.id, { onDelete: 'cascade' }),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+});
+
 // Study progress & contribution stats schema
 export const progressStats = pgTable('progress_stats', {
   id: serial('id').primaryKey(),
@@ -579,31 +669,107 @@ export type InsertTask = z.infer<typeof insertTaskSchema>;
 export type UpdateTask = z.infer<typeof updateTaskSchema>;
 export type Task = typeof tasks.$inferSelect;
 
-// Notifications schema
-export const notifications = pgTable('notifications', {
-  id: serial('id').primaryKey(),
-  type: text('type').notNull(), // comment, mention, task_due, task_assigned
-  title: text('title').notNull(),
-  content: text('content').notNull(),
-  recipientId: integer('recipient_id')
-    .notNull()
-    .references(() => members.id, { onDelete: 'cascade' }),
-  senderId: integer('sender_id').references(() => members.id, { onDelete: 'set null' }),
-  relatedPageId: integer('related_page_id').references(() => wikiPages.id, { onDelete: 'cascade' }),
-  relatedTaskId: integer('related_task_id').references(() => tasks.id, { onDelete: 'cascade' }),
-  relatedCommentId: integer('related_comment_id').references(() => comments.id, {
-    onDelete: 'cascade',
-  }),
-  isRead: boolean('is_read').notNull().default(false),
-  createdAt: timestamp('created_at').notNull().defaultNow(),
+// Notifications schema (WP0a, drizzle/0026_notifications_to_accounts.sql). A notification is
+// addressed to an account (users.id) and belongs to the organization it was created in: it is
+// listed, counted and opened only by that account, and only while the account belongs to that
+// organization. The roster (`members`) has no part in it.
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: serial('id').primaryKey(),
+    type: text('type').notNull(), // comment, mention, task_due, task_assigned, system
+    title: text('title').notNull(),
+    content: text('content').notNull(),
+    recipientUserId: integer('recipient_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    organizationId: integer('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    // The account whose action caused it, set by the server; null for workflow and system notifications.
+    senderUserId: integer('sender_user_id').references(() => users.id, { onDelete: 'set null' }),
+    relatedPageId: integer('related_page_id').references(() => wikiPages.id, {
+      onDelete: 'cascade',
+    }),
+    relatedTaskId: integer('related_task_id').references(() => tasks.id, { onDelete: 'cascade' }),
+    relatedCommentId: integer('related_comment_id').references(() => comments.id, {
+      onDelete: 'cascade',
+    }),
+    isRead: boolean('is_read').notNull().default(false),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_notifications_recipient_user').on(table.recipientUserId, table.organizationId),
+  ]
+);
+
+// Notifications that migration 0026 could not assign to an account, kept with the reason. Declared
+// here only so that `drizzle-kit push --force` does not drop the table; no application code reads
+// or writes it, and it has no foreign keys on purpose (it outlives the rows it describes).
+export const notificationRosterArchive = pgTable('notification_roster_archive', {
+  notificationId: integer('notification_id').primaryKey(),
+  reason: text('reason').notNull(), // no_account, account_without_organization, other_organization, no_roster_row, sender_unmapped
+  recipientMemberId: integer('recipient_member_id').notNull(),
+  senderMemberId: integer('sender_member_id'),
+  type: text('type'),
+  title: text('title'),
+  content: text('content'),
+  relatedPageId: integer('related_page_id'),
+  relatedTaskId: integer('related_task_id'),
+  relatedCommentId: integer('related_comment_id'),
+  isRead: boolean('is_read'),
+  createdAt: timestamp('created_at'),
+  archivedAt: timestamp('archived_at').notNull().defaultNow(),
 });
 
+// What the server writes: the sender and the organization are set by the server from the session.
 export const insertNotificationSchema = createInsertSchema(notifications).omit({
   id: true,
   createdAt: true,
 });
 
 export const updateNotificationSchema = insertNotificationSchema.partial();
+
+// What a client may send. Strict on purpose: a body that still names a roster id (`recipientId`,
+// `senderId`) is refused instead of being read as an account id, and so is a body that names the
+// sender or the organization, which only the server decides.
+const optionalRelatedId = z.number().int().positive().nullable().optional();
+
+// The kinds a person may send. Kinds that only server code creates (the workflow's `system`) are
+// refused from the route; server-side creation does not go through it.
+export const memberNotificationTypes = ['comment', 'mention', 'task_due', 'task_assigned'] as const;
+
+export const createNotificationRequestSchema = z
+  .object({
+    type: z.enum(memberNotificationTypes),
+    title: z.string().trim().min(1).max(200),
+    content: z.string().max(2000),
+    recipientUserId: z.number().int().positive(),
+    relatedPageId: optionalRelatedId,
+    relatedTaskId: optionalRelatedId,
+    relatedCommentId: optionalRelatedId,
+    isRead: z.boolean().optional(),
+  })
+  .strict();
+
+// The fixed fields (recipient, sender, organization, related records) are accepted only to echo
+// the stored value; the route refuses a different one.
+export const updateNotificationRequestSchema = z
+  .object({
+    isRead: z.boolean().optional(),
+    // Same bounds as at creation: a recipient editing their own row cannot store more than a
+    // sender could.
+    title: z.string().trim().min(1).max(200).optional(),
+    content: z.string().max(2000).optional(),
+    type: z.string().max(50).optional(),
+    recipientUserId: z.number().int().positive().optional(),
+    senderUserId: z.number().int().positive().nullable().optional(),
+    organizationId: z.number().int().positive().optional(),
+    relatedPageId: optionalRelatedId,
+    relatedTaskId: optionalRelatedId,
+    relatedCommentId: optionalRelatedId,
+  })
+  .strict();
 
 export type InsertNotification = z.infer<typeof insertNotificationSchema>;
 export type UpdateNotification = z.infer<typeof updateNotificationSchema>;

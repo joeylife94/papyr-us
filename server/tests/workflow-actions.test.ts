@@ -56,6 +56,8 @@ vi.mock('../services/workflow', () => ({
   triggerWorkflows: vi.fn().mockResolvedValue(undefined),
   initWorkflowService: vi.fn(),
   executeWorkflow: vi.fn().mockResolvedValue({ success: true }),
+  // these workflows never use the AI action (the route asks, #124 X1c P5a)
+  workflowUsesAi: () => false,
 }));
 
 vi.mock('../storage', async (importOriginal) => {
@@ -123,6 +125,12 @@ describe('TC-WF-API: POST /api/workflows action validation', () => {
   beforeEach(() => {
     // Storage stubs required by requireTeamMembership + workflow creation
     (storage.getUserTeamIds as ReturnType<typeof vi.fn>).mockResolvedValue([TEAM_ID]);
+    // The route reads the creator from the signed-in account
+    (storage.getUserAccount as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: 1,
+      email: 'user@wf-test.com',
+      isActive: true,
+    });
     (storage.createWorkflow as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: 1,
       ...baseWorkflow,

@@ -60,9 +60,8 @@ async function createPage(title: string, blocks: unknown[] = []) {
       blocks,
       folder: 'docs',
       tags: [],
-      author: ALICE.email,
     },
-    ALICE.id
+    { userId: ALICE.id }
   );
 }
 
@@ -90,13 +89,12 @@ const duplicate = (source: any, slug = `${source.slug}-copy`) =>
       blocks: source.blocks,
       folder: source.folder,
       tags: source.tags,
-      author: BOB.email,
       parentId: source.parentId,
       teamId: source.teamId,
       isPublished: false,
       metadata: source.metadata,
     },
-    BOB.id
+    { userId: BOB.id }
   );
 
 async function counts() {
@@ -142,7 +140,8 @@ beforeAll(async () => {
   scoped = new Pool({ connectionString: scopedUrl });
   await scoped.query(`
     CREATE TABLE users (
-      id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL, email VARCHAR(255) NOT NULL UNIQUE
+      id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL, email VARCHAR(255) NOT NULL UNIQUE,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE
     );
     CREATE TABLE page_permissions (
       id SERIAL PRIMARY KEY, page_id INTEGER NOT NULL, entity_type TEXT NOT NULL,
@@ -418,5 +417,69 @@ describe('page duplication with inline databases (real Postgres)', () => {
     }
     expect(await counts()).toEqual(before);
     expect(await visibleCopies()).toEqual([{ blocks: copy.blocks }]);
+  });
+});
+
+// WP11: nesting is made consistent on creation and on copy, like on every other write of blocks.
+describe('nested blocks on create and duplicate (real Postgres)', () => {
+  const inconsistent = [
+    { id: 't', type: 'toggle', content: 'Summary', properties: {}, order: 0, children: [] },
+    {
+      id: 'a',
+      type: 'paragraph',
+      content: 'inside',
+      properties: {},
+      order: 1,
+      children: [],
+      indent: 6,
+      parentId: 'ghost',
+    },
+    {
+      id: 'z',
+      type: 'paragraph',
+      content: 'out',
+      properties: {},
+      order: 2,
+      children: [],
+      parentId: 't',
+    },
+  ];
+
+  it('a new page stores a clamped indent and a recomputed parentId', async () => {
+    const page = await createPage('Nested create', inconsistent);
+    expect(page.blocks.map((b: any) => [b.indent ?? 0, b.parentId ?? null])).toEqual([
+      [0, null],
+      [1, 't'],
+      [0, null],
+    ]);
+  });
+
+  it('a copy keeps the nesting of its source, and one made from an inconsistent source is normalised', async () => {
+    const source = await createPage('Nested source', [
+      inconsistent[0],
+      { ...inconsistent[1], indent: 1, parentId: 't' },
+      { ...inconsistent[2], parentId: undefined },
+    ]);
+    const copy = await duplicate(source);
+    expect(copy.blocks).toEqual(source.blocks);
+
+    const forced = await storage.duplicateWikiPage(
+      source.id,
+      {
+        title: 'Forced copy',
+        slug: 'forced-copy',
+        content: '',
+        blocks: inconsistent,
+        folder: 'docs',
+        tags: [],
+        isPublished: false,
+      },
+      { userId: BOB.id }
+    );
+    expect(forced.blocks.map((b: any) => [b.indent ?? 0, b.parentId ?? null])).toEqual([
+      [0, null],
+      [1, 't'],
+      [0, null],
+    ]);
   });
 });

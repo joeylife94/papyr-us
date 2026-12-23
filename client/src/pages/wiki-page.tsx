@@ -5,13 +5,15 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TableOfContents } from '@/components/layout/table-of-contents';
-import { Comments } from '@/components/wiki/comments';
+import { Comments, openThreadsOf, usePageComments } from '@/components/wiki/comments';
+import { PageShareControl } from '@/components/permissions/page-share-control';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/useAuth';
+import { useOrganization } from '@/hooks/useOrganization';
 import { useCollaboration } from '@/hooks/useCollaboration';
 import { useFeatureFlags } from '@/features/FeatureFlagsContext';
 import { useWorkspaceScope } from '@/hooks/useActiveWorkspace';
-import { usePageAutosave } from '@/hooks/usePageAutosave';
+import { usePageAutosave, type PageField, type PageWithRevision } from '@/hooks/usePageAutosave';
 import { CollaboratorCursors } from '@/components/collaboration/CollaboratorCursors';
 import { TypingIndicator } from '@/components/collaboration/TypingIndicator';
 import { CollaboratorPresence } from '@/components/collaboration/CollaboratorPresence';
@@ -22,11 +24,18 @@ import { UnlinkedMentions } from '@/components/page/unlinked-mentions';
 import { PageHistory } from '@/components/page-history';
 import { BlockEditor } from '@/components/blocks/block-editor';
 import { PageReaderBody } from '@/components/database/page-reader-body';
-import { PageProperties, PageTitle, SaveStatus } from '@/components/page/page-editor-parts';
+import {
+  PageProperties,
+  PageTitle,
+  SaveConflictNotice,
+  SaveStatus,
+} from '@/components/page/page-editor-parts';
 import { PageIcon, PageIconPicker } from '@/components/page/page-icon';
 import { AddPageCoverButton, EditablePageCover, PageCover } from '@/components/page/page-cover';
 import { Backlinks } from '@/components/page/page-links';
 import { PageTagLinks } from '@/components/page/page-tag-links';
+import { FavoriteToggle } from '@/components/page/favorite-toggle';
+import { useRecentPages } from '@/hooks/useRecentPages';
 import { apiRequest, invalidatePageLists } from '@/lib/queryClient';
 import { extractHeadings, estimateReadingTime } from '@/lib/markdown';
 import { blocksToContent, initialBlocksFor, parseTags } from '@/lib/page-content';
@@ -34,7 +43,15 @@ import { getUserId, getUserName } from '@/lib/user';
 import { jsonEqual } from '@shared/json-equal';
 import { formatDistanceToNow } from 'date-fns';
 import { ko } from 'date-fns/locale';
-import { Share, User, Clock, Calendar, AlertTriangle, Sparkles, Trash2 } from 'lucide-react';
+import {
+  User,
+  Clock,
+  Calendar,
+  AlertTriangle,
+  Sparkles,
+  Trash2,
+  MessageSquare,
+} from 'lucide-react';
 import {
   readPageCover,
   type Block,
@@ -61,6 +78,7 @@ export default function WikiPageView() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const { flags } = useFeatureFlags();
+  const { organization, aiAvailable } = useOrganization();
   const workspaceScope = useWorkspaceScope();
   const workspace = workspaceScope.kind === 'team' ? workspaceScope.workspace : null;
   const typingTimeoutRef = useRef<NodeJS.Timeout>();
@@ -76,17 +94,101 @@ export default function WikiPageView() {
     isLoading,
     error,
     refetch,
-  } = useQuery<WikiPage>({
+  } = useQuery<PageWithRevision>({
     queryKey: [`/api/pages/slug/${slug}`],
     enabled: !!slug,
   });
 
+  // The editor bases its saves on the revision of the page it opens on. The page is cached for
+  // the session, so a page reopened from the cache may be older than what is stored now; it is
+  // read afresh on every visit, and the editor opens on that read.
+  const [readFreshFor, setReadFreshFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (!slug) return;
+    let current = true;
+    queryClient
+      .fetchQuery({ queryKey: [`/api/pages/slug/${slug}`], staleTime: 0 })
+      .catch(() => undefined)
+      .finally(() => {
+        if (current) setReadFreshFor(slug);
+      });
+    return () => {
+      current = false;
+    };
+  }, [slug, queryClient]);
+  const awaitingFreshRead = !!slug && readFreshFor !== slug;
+
+  // AI on a page is offered only to a member granted AI in an organization with AI on, and only
+  // when the page belongs to that same organization (false while either is loading or failed)
+  const aiOfferedOnPage =
+    aiAvailable &&
+    organization != null &&
+    page?.organizationId != null &&
+    Number(page.organizationId) === organization.id;
+
   // Edit rights decide between the in-place editor and the read-only view (issue #103 E2).
-  const { data: access, isLoading: accessLoading } = useQuery<{ canEdit: boolean }>({
+  const { data: access, isLoading: accessLoading } = useQuery<{
+    canEdit: boolean;
+    canComment?: boolean;
+  }>({
     queryKey: [`/api/pages/${page?.id}/access`],
     enabled: !!page?.id,
+    // A change of this account's level (a new editor, a downgrade) shows without a reload
+    staleTime: 0,
+    refetchInterval: 30_000,
   });
   const canEdit = !!access?.canEdit;
+  // Block comments, resolve and reopen are offered to whoever may comment on the page.
+  const canComment = canEdit || !!access?.canComment;
+  const { data: pageComments } = usePageComments(page?.id);
+  const openThreads = useMemo(() => openThreadsOf(pageComments), [pageComments]);
+  const openThreadsByBlock = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const thread of openThreads) {
+      if (thread.blockId && thread.blockExists)
+        counts[thread.blockId] = (counts[thread.blockId] ?? 0) + 1;
+    }
+    return counts;
+  }, [openThreads]);
+  // The editor's comment button or marker asks the comments panel to show one block's threads.
+  // The editor's blocks as they are now (and the flush that saves them), for the panel.
+  const [liveBlocks, setLiveBlocks] = useState<{ pageId: number; blocks: Block[] } | null>(null);
+  const flushEditsRef = useRef<() => Promise<boolean>>(async () => true);
+  const panelBlocks =
+    page && liveBlocks?.pageId === page.id ? liveBlocks.blocks : page ? initialBlocksFor(page) : [];
+  // A request belongs to the page it was made on; it is ignored on any other page.
+  const [commentFocus, setCommentFocus] = useState<{
+    pageId: number;
+    blockId: string;
+    nonce: number;
+  } | null>(null);
+  useEffect(() => setCommentFocus(null), [page?.id]);
+  const blockComments = useMemo(
+    () =>
+      canComment
+        ? {
+            counts: openThreadsByBlock,
+            onOpen: (blockId: string) =>
+              setCommentFocus((current) => ({
+                pageId: page?.id ?? 0,
+                blockId,
+                nonce: (current?.nonce ?? 0) + 1,
+              })),
+          }
+        : undefined,
+    [canComment, openThreadsByBlock, page?.id]
+  );
+
+  // The page opened is the newest "최근 문서" entry (its id and title only), once the server has
+  // answered with it: a page that answers 403/404 never gets there.
+  const { record: recordRecent } = useRecentPages();
+  const recentId = page?.id;
+  const recentTitle = page?.title;
+  const recentOrganizationId = page?.organizationId;
+  useEffect(() => {
+    if (recentId == null) return;
+    recordRecent({ id: recentId, title: recentTitle ?? '', organizationId: recentOrganizationId });
+  }, [recentId, recentTitle, recentOrganizationId, recordRecent]);
 
   const content = liveContent ?? page?.content ?? '';
   const headings = useMemo(() => extractHeadings(content), [content]);
@@ -197,7 +299,7 @@ export default function WikiPageView() {
     setReloadKey((key) => key + 1);
   };
 
-  if (isLoading || (page && accessLoading)) {
+  if (isLoading || awaitingFreshRead || (page && accessLoading)) {
     return (
       <div className="mx-auto w-full max-w-3xl">
         <article className="px-1 py-5 sm:px-2 sm:py-8">
@@ -248,28 +350,23 @@ export default function WikiPageView() {
         currentUpdatedAt={page.updatedAt}
         onRestored={handleRestored}
       />
-      <Button
-        variant={showAICopilot ? 'default' : 'outline'}
-        size="sm"
-        onClick={() => {
-          setShowAICopilot(!showAICopilot);
-          setIsCopilotMinimized(false);
-        }}
-        className="gap-2"
-      >
-        <Sparkles className="h-4 w-4" />
-        AI 코파일럿
-      </Button>
-      <div className="ml-auto flex items-center gap-1">
+      {aiOfferedOnPage && (
         <Button
-          variant="ghost"
-          size="icon"
-          onClick={handleShare}
-          title="링크 공유"
-          aria-label="링크 공유"
+          variant={showAICopilot ? 'default' : 'outline'}
+          size="sm"
+          onClick={() => {
+            setShowAICopilot(!showAICopilot);
+            setIsCopilotMinimized(false);
+          }}
+          className="gap-2"
         >
-          <Share className="h-4 w-4" />
+          <Sparkles className="h-4 w-4" />
+          AI 코파일럿
         </Button>
+      )}
+      <div className="ml-auto flex items-center gap-1">
+        <FavoriteToggle pageId={page.id} pageTitle={page.title} />
+        <PageShareControl pageId={page.id} pageTitle={page.title} onCopyLink={handleShare} />
         <Button
           variant="ghost"
           size="icon"
@@ -331,12 +428,22 @@ export default function WikiPageView() {
               reloadToken={reloadKey}
               page={page}
               teamName={workspace?.name}
+              aiOfferedOnPage={aiOfferedOnPage}
               actions={actions}
               breadcrumb={breadcrumb}
               onContentChange={setLiveContent}
+              openThreads={openThreads.length}
+              blockComments={blockComments}
+              onBlocksChange={(next) => setLiveBlocks({ pageId: page.id, blocks: next })}
+              flushEditsRef={flushEditsRef}
             />
           ) : (
-            <ReadOnlyPageBody page={page} actions={actions} breadcrumb={breadcrumb} />
+            <ReadOnlyPageBody
+              page={page}
+              actions={actions}
+              breadcrumb={breadcrumb}
+              openThreads={openThreads.length}
+            />
           )}
 
           <Backlinks pageId={page.id} />
@@ -348,18 +455,30 @@ export default function WikiPageView() {
           </section>
 
           <section className="mt-12 border-t border-border pt-8">
-            <Comments pageId={page.id} />
+            <Comments
+              key={page.id}
+              pageId={page.id}
+              blocks={panelBlocks}
+              canComment={canComment}
+              focusRequest={commentFocus?.pageId === page.id ? commentFocus : null}
+              beforeBlockComment={canEdit ? () => flushEditsRef.current() : undefined}
+            />
           </section>
 
           <section className="mt-12">
-            <RelatedPages pageId={page.id} pageTitle={page.title} pageContent={content} />
+            <RelatedPages
+              pageId={page.id}
+              pageTitle={page.title}
+              pageContent={content}
+              enabled={aiOfferedOnPage}
+            />
           </section>
         </article>
       </div>
 
       <TableOfContents headings={headings} />
 
-      {showAICopilot && (
+      {aiOfferedOnPage && showAICopilot && (
         <AICopilotSidebar
           pageId={page.id}
           pageTitle={page.title}
@@ -375,12 +494,22 @@ export default function WikiPageView() {
 }
 
 interface BodyProps {
-  page: WikiPage;
+  page: PageWithRevision;
   actions: React.ReactNode;
   breadcrumb: (title: string, icon?: string | null) => React.ReactNode;
+  /** How many comment threads are open; the header shows it. */
+  openThreads: number;
 }
 
-function PageMeta({ page, content }: { page: WikiPage; content: string }) {
+function PageMeta({
+  page,
+  content,
+  openThreads,
+}: {
+  page: WikiPage;
+  content: string;
+  openThreads: number;
+}) {
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted-foreground">
       <span className="flex min-w-0 items-center gap-1.5">
@@ -397,12 +526,20 @@ function PageMeta({ page, content }: { page: WikiPage; content: string }) {
         <Clock className="h-3.5 w-3.5 shrink-0" />
         <span>{estimateReadingTime(content)}분 분량</span>
       </span>
+      <a
+        href="#page-comments"
+        data-testid="open-thread-count"
+        className="flex items-center gap-1.5 hover:text-foreground"
+      >
+        <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+        <span>열린 토론 {openThreads}</span>
+      </a>
     </div>
   );
 }
 
 /** Readers without edit rights see the rendered page. */
-function ReadOnlyPageBody({ page, actions, breadcrumb }: BodyProps) {
+function ReadOnlyPageBody({ page, actions, breadcrumb, openThreads }: BodyProps) {
   return (
     <>
       {breadcrumb(page.title, page.icon)}
@@ -410,7 +547,7 @@ function ReadOnlyPageBody({ page, actions, breadcrumb }: BodyProps) {
         <PageCover cover={readPageCover(page.metadata)} />
         {page.icon && <PageIcon icon={page.icon} className="block text-[44px]" />}
         <PageTitle initialTitle={page.title} editable={false} />
-        <PageMeta page={page} content={page.content} />
+        <PageMeta page={page} content={page.content} openThreads={openThreads} />
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Badge variant="secondary" className="capitalize">
             {page.folder}
@@ -429,9 +566,16 @@ function ReadOnlyPageBody({ page, actions, breadcrumb }: BodyProps) {
 
 interface EditableBodyProps extends BodyProps {
   teamName?: string;
+  /** AI is allowed on this page (the caller's organization has AI on and owns the page). */
+  aiOfferedOnPage: boolean;
   /** Changes after a restore: reset the editor to the restored page without remounting it. */
   reloadToken: number;
   onContentChange: (content: string) => void;
+  blockComments?: React.ComponentProps<typeof BlockEditor>['blockComments'];
+  /** The blocks as they are now, for the comments panel. */
+  onBlocksChange: (blocks: Block[]) => void;
+  /** Set to a function that saves pending edits and says whether they are all saved. */
+  flushEditsRef: React.MutableRefObject<() => Promise<boolean>>;
 }
 
 /**
@@ -441,13 +585,36 @@ interface EditableBodyProps extends BodyProps {
 function EditablePageBody({
   page,
   teamName,
+  aiOfferedOnPage,
   reloadToken,
   actions,
   breadcrumb,
   onContentChange,
+  openThreads,
+  blockComments,
+  onBlocksChange,
+  flushEditsRef,
 }: EditableBodyProps) {
   const queryClient = useQueryClient();
+  const { flags } = useFeatureFlags();
   const [title, setTitle] = useState(page.title);
+  // The title field is uncontrolled; when the page's title is taken over from elsewhere, this
+  // tells it to show the new text (and how often that happened).
+  // The block components keep their own copy of a block's text (heading, to-do and code do not
+  // follow their props), so when blocks are taken over from the stored page the body is mounted
+  // again (`bodyEpoch` is its key). The person is never writing the body then: blocks they write,
+  // or have focus in, collide instead of being taken over.
+  //
+  // Every emission of the body is tied to the epoch of the render whose callback carried it. Some
+  // blocks report their state from an effect with whatever body they last rendered with (a table
+  // does on every render), so right after the body was taken over, the old instance can still
+  // report the old body. `bodyEpochRef` moves on synchronously when blocks are adopted, while the
+  // state (and so the callbacks of renders made before the adoption took effect) keeps the old
+  // value until the new body renders; an emission whose epoch is not the current one is dropped.
+  const [bodyEpoch, setBodyEpoch] = useState(0);
+  const bodyEpochRef = useRef(0);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [titleReplace, setTitleReplace] = useState<{ token: number; text: string } | undefined>();
   const [blocks, setBlocks] = useState<Block[]>(() => initialBlocksFor(page));
   // The blocks last shown, read synchronously: the Yjs sync hands back the blocks the page
   // already has, and saving that echo would be a no-op autosave.
@@ -458,15 +625,54 @@ function EditablePageBody({
   const [cover, setCover] = useState<PageCoverValue | null>(() => readPageCover(page.metadata));
   const { data: folders = [] } = useQuery<string[]>({ queryKey: ['/api/folders'] });
 
-  const { status, queue, flush, reset } = usePageAutosave(page.id, {
-    onSaved: () => {
-      // Lists and the sidebar show titles, icons and folders; refresh them quietly.
-      void invalidatePageLists(queryClient);
-    },
-  });
+  // Show these fields of `source` in the editor in place of what is on screen. Called when the
+  // stored page differs from what the editor shows in fields the person is not writing (or after
+  // loading the latest page), before anything is saved on top of them.
+  const adoptFields = (source: PageWithRevision, fields: PageField[]) => {
+    for (const field of fields) {
+      if (field === 'title') {
+        setTitle(source.title);
+        setTitleReplace((previous) => ({ token: (previous?.token ?? 0) + 1, text: source.title }));
+      } else if (field === 'blocks') {
+        blocksRef.current = initialBlocksFor(source);
+        setBlocks(blocksRef.current);
+        bodyEpochRef.current += 1;
+        setBodyEpoch(bodyEpochRef.current);
+      } else if (field === 'tags') setTagsText(source.tags.join(', '));
+      else if (field === 'folder') setFolder(source.folder);
+      else if (field === 'icon') setIcon(source.icon ?? null);
+      else if (field === 'cover') setCover(readPageCover(source.metadata));
+    }
+  };
+  const showPage = (source: PageWithRevision) =>
+    adoptFields(source, ['title', 'blocks', 'tags', 'folder', 'icon', 'cover']);
 
+  const { status, queue, flush, flushSaved, reset, conflict, loadLatest, keepMine } =
+    usePageAutosave(page.id, {
+      // Saves name the revision this editor loaded (WP1); with realtime collaboration on, the
+      // collaboration server saves the page itself and a client's base would always be stale.
+      page,
+      guarded: !flags.FEATURE_COLLABORATION,
+      adopt: adoptFields,
+      // Focus inside the body editor: it may hold input it has not emitted (an open table cell).
+      writing: () => (bodyRef.current?.contains(document.activeElement) ? ['blocks'] : []),
+      onSaved: () => {
+        // Lists and the sidebar show titles, icons and folders; refresh them quietly.
+        void invalidatePageLists(queryClient);
+      },
+    });
+
+  // The epoch this render's callbacks belong to.
+  const emitterEpoch = bodyEpoch;
   const content = useMemo(() => blocksToContent(blocks), [blocks]);
   useEffect(() => onContentChange(content), [content, onContentChange]);
+  useEffect(() => onBlocksChange(blocks), [blocks]);
+  useEffect(() => {
+    flushEditsRef.current = flushSaved;
+    return () => {
+      flushEditsRef.current = async () => true;
+    };
+  }, [flushSaved, flushEditsRef]);
 
   // A restore replaced the page: drop unsent edits and show the restored state. The history
   // panel stays mounted (it lives in `actions`), so it can report and be closed normally.
@@ -476,16 +682,31 @@ function EditablePageBody({
       firstRender.current = false;
       return;
     }
-    reset();
-    setTitle(page.title);
-    blocksRef.current = initialBlocksFor(page);
-    setBlocks(blocksRef.current);
-    setFolder(page.folder);
-    setTagsText(page.tags.join(', '));
-    setIcon(page.icon ?? null);
-    setCover(readPageCover(page.metadata));
+    reset(page);
+    showPage(page);
     // Only when the token changes; `page` is the refetched page by then.
   }, [reloadToken]);
+
+  // "Load latest" after a conflict: the page as it is stored now (read when the button is
+  // pressed) replaces the unsent edits.
+  const handleLoadLatest = async () => {
+    const latest = await loadLatest();
+    if (!latest) return;
+    showPage(latest);
+    queryClient.setQueryData([`/api/pages/slug/${page.slug}`], latest);
+    void invalidatePageLists(queryClient);
+  };
+
+  // The notice appears above the field the person may be typing in: focus stays where it is (the
+  // notice is announced as an alert, not focused), and the field is kept in view.
+  const conflictOpen = !!conflict;
+  useEffect(() => {
+    if (!conflictOpen) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  }, [conflictOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -515,6 +736,16 @@ function EditablePageBody({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <SaveStatus status={status} />
         </div>
+        {conflict && (
+          <SaveConflictNotice
+            fields={conflict.fields}
+            mineFields={conflict.mine}
+            mine={{ title, content, folder, tags: tagsText, icon, cover }}
+            theirs={conflict.page}
+            onLoadLatest={() => void handleLoadLatest()}
+            onKeepMine={keepMine}
+          />
+        )}
         {cover && (
           <EditablePageCover cover={cover} teamId={page.teamId ?? null} onChange={changeCover} />
         )}
@@ -531,6 +762,7 @@ function EditablePageBody({
         <PageTitle
           key={reloadToken}
           initialTitle={page.title}
+          replaceWith={titleReplace}
           editable
           onEnter={focusFirstBlock}
           onChange={(next) => {
@@ -539,7 +771,7 @@ function EditablePageBody({
             if (next) queue({ title: next });
           }}
         />
-        <PageMeta page={page} content={content} />
+        <PageMeta page={page} content={content} openThreads={openThreads} />
         <PageProperties
           folder={folder}
           folders={folders}
@@ -558,10 +790,12 @@ function EditablePageBody({
         <PageTagLinks tags={parseTags(tagsText)} />
         {actions}
       </header>
-      <div data-page-body className="min-w-0">
+      <div data-page-body ref={bodyRef} className="min-w-0">
         <BlockEditor
+          key={bodyEpoch}
           blocks={blocks}
           onChange={(next) => {
+            if (emitterEpoch !== bodyEpochRef.current) return;
             if (jsonEqual(next, blocksRef.current)) return;
             blocksRef.current = next;
             setBlocks(next);
@@ -569,10 +803,12 @@ function EditablePageBody({
           }}
           teamName={teamName}
           pageId={page.id}
+          aiOfferedOnPage={aiOfferedOnPage}
           userId={getUserId()}
           userName={getUserName()}
           useYjs={true}
           linkTeamId={page.teamId}
+          blockComments={blockComments}
         />
       </div>
     </>

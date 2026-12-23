@@ -11,6 +11,7 @@ import * as aiService from './ai.js';
 import { sendEmail, isEmailConfigured } from './email.js';
 import logger from './logger.js';
 import { fetchWithRetry, ExternalIntegrationError } from './resilience.js';
+import { stripUnlistedMentions } from '../../shared/comment-mentions.js';
 
 let _storage: DBStorage | null = null;
 
@@ -48,6 +49,29 @@ function normalizeTeamId(value: unknown): number | null {
  */
 function workflowTeamOf(context: Record<string, any>): number | null {
   return normalizeTeamId(context.workflow?.teamId);
+}
+
+/** Whether the actions include the AI summary action. Nothing else sends content to a provider. */
+export function workflowUsesAi(actions: unknown): boolean {
+  return (
+    Array.isArray(actions) &&
+    actions.some(
+      (action) => action !== null && typeof action === 'object' && action.type === 'run_ai_summary'
+    )
+  );
+}
+
+/** Whether the organization of the workflow's own team has AI on; false on any doubt. */
+async function workflowTeamHasAi(context: Record<string, any>): Promise<boolean> {
+  const teamId = workflowTeamOf(context);
+  if (teamId === null) return false;
+  try {
+    const storage = getWorkflowStorage();
+    const organizationId = await storage.getTeamOrganizationId(teamId);
+    return (await storage.isOrganizationAiEnabled(organizationId)) === true;
+  } catch {
+    return false;
+  }
 }
 
 /** A live page of the workflow's team with this id, or null: the only pages an action may touch. */
@@ -128,14 +152,19 @@ async function executeAction(
       : config;
 
     switch (action.type) {
-      case 'send_notification':
-        // Create notifications for recipients
-        const recipients = processedConfig.recipients || [];
+      case 'send_notification': {
+        // Notifications are addressed to accounts (WP0a). `recipients` held roster ids; it is
+        // never read, and never translated: a roster id read as an account id would notify a
+        // different person. An action that still has it fails.
         const content =
           processedConfig.message || processedConfig.content || 'Workflow notification';
         const title = processedConfig.title || 'Workflow Alert';
+        const recipientUserIds: unknown = processedConfig.recipientUserIds;
+        if (recipientUserIds === undefined && 'recipients' in processedConfig) {
+          return { success: false, error: 'Notification actions take recipientUserIds' };
+        }
 
-        // Only members of the workflow team's organization are notified
+        // Only active accounts of the workflow team's organization are notified
         const workflowTeamId = workflowTeamOf(context);
         const organizationId =
           workflowTeamId === null
@@ -143,23 +172,27 @@ async function executeAction(
             : await getWorkflowStorage().getTeamOrganizationId(workflowTeamId);
 
         const notifications: any[] = [];
-        for (const recipientId of recipients) {
+        for (const recipientUserId of Array.isArray(recipientUserIds) ? recipientUserIds : []) {
           try {
             const recipientOrganizationId =
-              organizationId === null || !Number.isInteger(Number(recipientId))
+              organizationId === null || !Number.isInteger(recipientUserId) || recipientUserId <= 0
                 ? null
-                : await getWorkflowStorage().getMemberOrganizationId(Number(recipientId));
+                : await getWorkflowStorage().getNotificationRecipientOrganizationId(
+                    recipientUserId
+                  );
             if (organizationId === null || recipientOrganizationId !== organizationId) {
               logger.warn(
                 'Skipped notification for a recipient outside the workflow organization',
                 {
-                  recipientId,
+                  recipientUserId,
                 }
               );
               continue;
             }
             const notification = await getWorkflowStorage().createNotification({
-              recipientId,
+              recipientUserId,
+              organizationId,
+              senderUserId: null,
               type: 'system',
               title,
               content,
@@ -168,7 +201,7 @@ async function executeAction(
             notifications.push(notification);
           } catch (error) {
             logger.error('Failed to create notification for recipient', {
-              recipientId,
+              recipientUserId,
               error: error instanceof Error ? error.message : 'Unknown error',
             });
           }
@@ -178,6 +211,7 @@ async function executeAction(
           success: notifications.length > 0,
           result: { sent: notifications.length, notifications },
         };
+      }
 
       case 'create_task':
         if (workflowTeamOf(context) === null) {
@@ -214,15 +248,19 @@ async function executeAction(
         if (workflowTeamOf(context) === null) {
           return { success: false, error: 'Workflow has no team' };
         }
-        const newPage = await getWorkflowStorage().createWikiPage({
-          title: processedConfig.title || 'New Page',
-          slug: processedConfig.title?.toLowerCase().replace(/\s+/g, '-') || `page-${Date.now()}`,
-          content: processedConfig.content || '',
-          folder: processedConfig.folder || 'docs',
-          tags: processedConfig.tags || [],
-          author: context.trigger?.author || 'automation',
-          teamId: workflowTeamOf(context),
-        });
+        // A workflow's page records automation as its creator: no account, and nothing is taken
+        // from the page that triggered it.
+        const newPage = await getWorkflowStorage().createWikiPage(
+          {
+            title: processedConfig.title || 'New Page',
+            slug: processedConfig.title?.toLowerCase().replace(/\s+/g, '-') || `page-${Date.now()}`,
+            content: processedConfig.content || '',
+            folder: processedConfig.folder || 'docs',
+            tags: processedConfig.tags || [],
+            teamId: workflowTeamOf(context),
+          },
+          { automation: true }
+        );
         return { success: true, result: newPage };
 
       case 'add_comment':
@@ -236,7 +274,11 @@ async function executeAction(
         const comment = await getWorkflowStorage().createComment({
           pageId: pageToComment.id,
           author: 'Automation Bot',
-          content: processedConfig.message || 'Automated comment',
+          // A workflow has no commenting account, so it mentions nobody: tokens become plain text.
+          content: stripUnlistedMentions(
+            String(processedConfig.message || 'Automated comment'),
+            new Set()
+          ),
           parentId: null,
         });
         return { success: true, result: comment };
@@ -245,18 +287,27 @@ async function executeAction(
         if (!context.trigger?.id || !processedConfig.tags) {
           return { success: false, error: 'Missing page ID or tags' };
         }
+        // The page is the workflow team's page (as everywhere in workflows); its tags are merged
+        // in one statement against the tags it has at that moment, so a tag saved by someone
+        // while the workflow ran is kept.
         const page = await getPageOfWorkflowTeam(context, context.trigger.id);
         if (!page) {
           return { success: false, error: 'Page not found' };
         }
-        // Add new tags
-        const updatedTags = Array.from(new Set([...page.tags, ...processedConfig.tags]));
-        await getWorkflowStorage().updateWikiPage(page.id, { tags: updatedTags });
+        const tagged = await getWorkflowStorage().mergePageTags(page.id, {
+          add: [...processedConfig.tags],
+        });
+        const updatedTags = tagged ? tagged.tags : page.tags;
         return { success: true, result: { tags: updatedTags } };
 
       case 'run_ai_summary':
         if (!context.trigger?.content) {
           return { success: false, error: 'No content to summarize' };
+        }
+        // Content goes to the provider only for a team whose organization has AI on; the
+        // organization follows from the workflow's own team, never from the trigger data.
+        if (!(await workflowTeamHasAi(context))) {
+          return { success: false, error: 'AI is turned off for this organization' };
         }
         const summary = await aiService.summarizeContent(context.trigger.content);
         return { success: true, result: { summary } };

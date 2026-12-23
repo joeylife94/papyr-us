@@ -3,10 +3,12 @@ import { Server as SocketIOServer, Socket } from 'socket.io';
 import { DBStorage } from '../storage.js';
 import logger from './logger.js';
 import { savePage, storagePageSaveStore } from './page-save.js';
-import { markdownToBlocks } from '../../shared/block-markdown.js';
-import { verifyAccessToken } from '../auth-tokens.js';
+import { blocksForPage } from '../../shared/block-markdown.js';
+import { randomUUID } from 'node:crypto';
+import { readBlocks, seedBlocks, YJS_SCHEMA_VERSION } from '../../shared/yjs-blocks.js';
+import { verifyActiveAccessToken } from '../auth-tokens.js';
 import { config } from '../config.js';
-import { onPageAccessChanged } from './page-access-events.js';
+import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
 
 /**
  * Collaboration robustness (Phase 3)
@@ -90,18 +92,6 @@ function getCollabConfig(): CollabConfig {
 /** Transaction origin for server-side reloads: broadcast to clients, but not a new edit to save. */
 const RELOAD_ORIGIN = 'papyrus:reload-from-db';
 
-/**
- * The block list a Yjs document should hold for a page. A page without blocks is seeded from its
- * Markdown content (#113 §1), with the same ids the browser gives it (client initialBlocksFor).
- */
-function blocksForPage(page: { id: number; blocks?: unknown; content?: string | null }): any[] {
-  if (Array.isArray(page.blocks) && page.blocks.length > 0) return page.blocks as any[];
-  if (page.content) {
-    return markdownToBlocks(page.content, { idPrefix: `block_seed_${page.id}` });
-  }
-  return [];
-}
-
 function parseDocumentId(
   documentId: unknown
 ): { ok: true; pageId: number } | { ok: false; reason: string } {
@@ -133,14 +123,25 @@ function extractCookieToken(cookieHeader: string | undefined): string | undefine
   return match ? match[1] : undefined;
 }
 
-function getSocketIdentity(socket: Socket, cfg: CollabConfig): SocketIdentity {
+/**
+ * The account behind a socket's access token, when that account is active now; nothing otherwise
+ * (no token, not an access token, a deactivated or unknown account, an account that cannot be read).
+ */
+async function getSocketIdentity(
+  socket: Socket,
+  cfg: CollabConfig,
+  storage: DBStorage
+): Promise<SocketIdentity> {
   if (!cfg.requireAuth) return {};
   const token =
     (socket.handshake.headers?.authorization as string | undefined)?.replace('Bearer ', '') ||
     extractCookieToken(socket.handshake.headers?.cookie as string | undefined);
   if (!token || typeof token !== 'string') return {};
   try {
-    const decoded = verifyAccessToken(token) as { id: number; email?: string };
+    const decoded = (await verifyActiveAccessToken(token, storage as any)) as {
+      id: number;
+      email?: string;
+    };
     return { userId: decoded.id, userEmail: decoded.email };
   } catch {
     return {};
@@ -185,10 +186,15 @@ function createSaveLimiter() {
   };
 }
 
+/** How a save ended: written, refused because the page is no longer editable, skipped, or failed. */
+export type SaveOutcome = 'saved' | 'not-editable' | 'skipped' | 'failed';
+
 type DocMetrics = {
   savesAttempted: number;
   savesSucceeded: number;
   savesFailed: number;
+  /** Saves refused because the page was trashed (or is gone) while the document was open. */
+  savesRefused: number;
   lastSaveAt?: number;
   lastSaveReason?: SaveReason;
   lastSaveDurationMs?: number;
@@ -198,9 +204,17 @@ type DocState = {
   documentId: string;
   pageId: number;
   ydoc: Y.Doc;
+  /**
+   * Names this incarnation of the document. A document rebuilt from the database (after an unload,
+   * an eviction, a restart, or a restore) gets a new epoch, so a client that kept an earlier one
+   * knows its copy is not a replica of this document.
+   */
+  epoch: string;
   clients: Set<string>;
   lastAccessAt: number;
   dirty: boolean;
+  /** Set once a save found the page no longer editable: nothing more is saved until a rejoin. */
+  pageNotEditable?: boolean;
   updateListener: (update: Uint8Array, origin: any) => void;
   debounceTimer?: NodeJS.Timeout;
   snapshotTimer?: NodeJS.Timeout;
@@ -208,9 +222,17 @@ type DocState = {
   metrics: DocMetrics;
 };
 
+class PageNotFoundError extends Error {
+  constructor(pageId: number) {
+    super(`Page ${pageId} not found`);
+  }
+}
+
 export class YjsCollaborationManager {
   private docs = new Map<string, DocState>();
   private socketDocuments = new Map<string, string>();
+  // Counts a socket's successful joins, so a re-check that started before a rejoin is dropped
+  private joinSeq = new Map<string, number>();
   private saveLimiter = createSaveLimiter();
 
   constructor(
@@ -238,12 +260,13 @@ export class YjsCollaborationManager {
 
     // Load persisted state before attaching update listeners.
     const page = await this.storage.getWikiPage(pageId);
+    if (!page) throw new PageNotFoundError(pageId);
     // Pages saved without blocks (API-, template- or import-created) open as the blocks their
     // Markdown content describes, seeded once per document so collaborators share the same blocks
     // instead of an empty array.
-    const initialBlocks = page ? blocksForPage(page) : [];
+    const initialBlocks = blocksForPage(page);
     if (initialBlocks.length > 0) {
-      ydoc.getArray('blocks').push(initialBlocks);
+      seedBlocks(ydoc, initialBlocks);
       logger.info('Loaded Yjs document state from database', {
         documentId,
         pageId,
@@ -255,6 +278,7 @@ export class YjsCollaborationManager {
       documentId,
       pageId,
       ydoc,
+      epoch: randomUUID(),
       clients: new Set(),
       lastAccessAt: Date.now(),
       dirty: false,
@@ -283,6 +307,7 @@ export class YjsCollaborationManager {
         savesAttempted: 0,
         savesSucceeded: 0,
         savesFailed: 0,
+        savesRefused: 0,
       },
     };
 
@@ -317,10 +342,32 @@ export class YjsCollaborationManager {
     return await this.createDoc(documentId, pageId);
   }
 
+  /** What a socket may do is tied to the document it joined: leaving one leaves no right behind. */
+  private clearSocketRights(socket: Socket): void {
+    socket.data.documentId = undefined;
+    socket.data.pageId = undefined;
+    socket.data.userPermission = null;
+    socket.data.canEdit = false;
+  }
+
+  /** Whether the socket is a member of this document (its room and its client set). */
+  isJoined(socket: Socket, documentId: string): boolean {
+    return (
+      this.socketDocuments.get(socket.id) === documentId && socket.data.documentId === documentId
+    );
+  }
+
+  /** Whether the socket joined `documentId` and was decided to be allowed to edit it. */
+  canEditIn(socket: Socket, documentId: string): boolean {
+    return this.isJoined(socket, documentId) && socket.data.canEdit === true;
+  }
+
   private detachSocketFromDocument(socket: Socket, documentId: string): void {
     const doc = this.docs.get(documentId);
     socket.leave(documentId);
     this.socketDocuments.delete(socket.id);
+    // A socket that is in no document holds no right to edit one
+    if (socket.data.documentId === documentId) this.clearSocketRights(socket);
     if (!doc) return;
 
     doc.clients.delete(socket.id);
@@ -331,23 +378,33 @@ export class YjsCollaborationManager {
     }
   }
 
+  /**
+   * Puts the socket into the document. Nothing about the socket changes until this has succeeded:
+   * a join that throws (page not found, room full, capacity) leaves the socket in the document it
+   * was in, with the rights it had there. `rights` are the edit decision made for exactly this
+   * page; they are stored together with the document they belong to. (Without `rights`, what the
+   * socket's data already holds is used, as unit tests that prepare a socket do.)
+   */
   async joinDocument(
     socket: Socket,
     documentId: string,
-    pageId: number
+    pageId: number,
+    rights?: { canEdit: boolean; permission: PermissionLevel | null }
   ): Promise<{ canEdit: boolean; permission: PermissionLevel | null }> {
-    const previousDocumentId = this.socketDocuments.get(socket.id);
-    if (previousDocumentId && previousDocumentId !== documentId) {
-      this.detachSocketFromDocument(socket, previousDocumentId);
-    }
-
     const doc = await this.getOrCreate(documentId, pageId);
     doc.lastAccessAt = Date.now();
+    // A new join checks the page again: the next save finds out whether it can be written
+    doc.pageNotEditable = false;
 
     if (!doc.clients.has(socket.id) && doc.clients.size >= this.cfg.maxClientsPerDoc) {
       throw new Error(
         `Room is full (COLLAB_MAX_CLIENTS_PER_DOC=${this.cfg.maxClientsPerDoc}) for ${documentId}`
       );
+    }
+
+    const previousDocumentId = this.socketDocuments.get(socket.id);
+    if (previousDocumentId && previousDocumentId !== documentId) {
+      this.detachSocketFromDocument(socket, previousDocumentId);
     }
 
     if (doc.ttlTimer) {
@@ -360,8 +417,15 @@ export class YjsCollaborationManager {
     socket.join(documentId);
     this.ensureSnapshotTimer(doc);
 
-    const permission = (socket.data.userPermission as PermissionLevel | null) ?? null;
-    const canEdit = !!socket.data.canEdit;
+    const permission = rights
+      ? rights.permission
+      : ((socket.data.userPermission as PermissionLevel | null) ?? null);
+    const canEdit = rights ? rights.canEdit : !!socket.data.canEdit;
+    socket.data.documentId = documentId;
+    socket.data.pageId = pageId;
+    socket.data.userPermission = permission;
+    socket.data.canEdit = canEdit;
+    this.joinSeq.set(socket.id, (this.joinSeq.get(socket.id) ?? 0) + 1);
 
     logger.info('User joined Yjs document', {
       documentId,
@@ -385,30 +449,63 @@ export class YjsCollaborationManager {
     for (const socket of this.namespace.sockets.values()) {
       const documentId = this.socketDocuments.get(socket.id);
       if (Number(socket.data.userId) !== userId || !documentId) continue;
-      const parsed = parseDocumentId(documentId);
-      if (!parsed.ok) continue;
-      const stillJoined = () => this.socketDocuments.get(socket.id) === documentId;
-
-      const canRead = await this.storage.checkPagePermission(userId, parsed.pageId, 'viewer');
-      if (!stillJoined()) continue;
-      if (!canRead) {
-        this.detachSocketFromDocument(socket, documentId);
-        socket.data.documentId = undefined;
-        socket.data.pageId = undefined;
-        socket.data.userPermission = null;
-        socket.data.canEdit = false;
-        socket.emit('yjs:error', {
-          message: 'Your access to this page has been revoked.',
-          code: 'ACCESS_REVOKED',
-        });
-        continue;
-      }
-
-      const permission = await this.storage.getUserPagePermission(userId, parsed.pageId);
-      if (!stillJoined()) continue;
-      socket.data.userPermission = permission;
-      socket.data.canEdit = permission === 'owner' || permission === 'editor';
+      await this.revalidateSocket(socket, documentId, userId);
     }
+  }
+
+  /**
+   * The same check for every socket on one page, whoever it belongs to (a page's public access
+   * changed, which names no account). A socket without an account is checked as signed out.
+   */
+  async revalidatePageAccess(pageId: number): Promise<void> {
+    for (const socket of this.namespace.sockets.values()) {
+      const documentId = this.socketDocuments.get(socket.id);
+      if (!documentId) continue;
+      const parsed = parseDocumentId(documentId);
+      if (!parsed.ok || parsed.pageId !== pageId) continue;
+      const userId = Number(socket.data.userId);
+      await this.revalidateSocket(
+        socket,
+        documentId,
+        Number.isInteger(userId) && userId > 0 ? userId : undefined
+      );
+    }
+  }
+
+  private async revalidateSocket(
+    socket: Socket,
+    documentId: string,
+    userId: number | undefined
+  ): Promise<void> {
+    const parsed = parseDocumentId(documentId);
+    if (!parsed.ok) return;
+    const seq = this.joinSeq.get(socket.id);
+    const stillJoined = () =>
+      this.socketDocuments.get(socket.id) === documentId && this.joinSeq.get(socket.id) === seq;
+
+    const canRead = await this.storage.checkPagePermission(userId, parsed.pageId, 'viewer');
+    if (!stillJoined()) return;
+    if (!canRead) {
+      this.detachSocketFromDocument(socket, documentId);
+      this.clearSocketRights(socket);
+      socket.emit('yjs:error', {
+        message: 'Your access to this page has been revoked.',
+        code: 'ACCESS_REVOKED',
+      });
+      return;
+    }
+
+    const canEdit = await this.storage.canEditPage(userId, parsed.pageId);
+    if (!stillJoined()) return;
+    const changed = socket.data.canEdit !== canEdit;
+    socket.data.userPermission = canEdit ? 'editor' : 'viewer';
+    socket.data.canEdit = canEdit;
+    if (changed) socket.emit('yjs:rights', { canEdit });
+  }
+
+  /** Drops what is kept per socket once it has disconnected. */
+  forgetSocket(socket: Socket): void {
+    this.joinSeq.delete(socket.id);
   }
 
   leaveDocument(socket: Socket): void {
@@ -458,7 +555,7 @@ export class YjsCollaborationManager {
 
   markDirty(documentId: string): void {
     const doc = this.docs.get(documentId);
-    if (!doc) return;
+    if (!doc || doc.pageNotEditable) return;
     doc.dirty = true;
     doc.lastAccessAt = Date.now();
     this.scheduleDebouncedSave(doc);
@@ -476,38 +573,91 @@ export class YjsCollaborationManager {
     if (!page) return 0;
     const blocks = blocksForPage(page);
     for (const doc of docs) {
-      doc.ydoc.transact(() => {
-        const yblocks = doc.ydoc.getArray('blocks');
-        yblocks.delete(0, yblocks.length);
-        if (blocks.length > 0) yblocks.push(blocks);
-      }, RELOAD_ORIGIN);
+      seedBlocks(doc.ydoc, blocks, RELOAD_ORIGIN);
       doc.dirty = false;
+      // Edits a disconnected client made to the blocks that were just replaced cannot merge into
+      // the restored page: a new epoch makes such a client start over and tell its person.
+      doc.epoch = randomUUID();
+      this.namespace.to(doc.documentId).emit('yjs:epoch', { epoch: doc.epoch });
+      doc.pageNotEditable = false;
+      // Every connected client's edit right is decided again from the page as it now is (a client
+      // that lost it while the page was in the trash gets it back if it still has the right), and
+      // periodic snapshots run again while anyone is connected.
+      for (const socketId of Array.from(doc.clients)) {
+        const socket = this.namespace.sockets.get(socketId);
+        const userId = Number(socket?.data.userId);
+        if (socket) {
+          await this.revalidateSocket(
+            socket,
+            doc.documentId,
+            Number.isInteger(userId) && userId > 0 ? userId : undefined
+          );
+        }
+      }
+      if (doc.clients.size > 0) this.ensureSnapshotTimer(doc);
     }
     logger.info('Reloaded Yjs documents from database', { pageId, documents: docs.length });
     return docs.length;
   }
 
-  async saveDoc(documentId: string, reason: SaveReason): Promise<void> {
+  /**
+   * A save found the page trashed (or gone): nothing was written. The document stops saving, its
+   * clients lose their edit right, and each of them is told once that the page is no longer editable.
+   */
+  private refuseSave(doc: DocState, reason: SaveReason): void {
+    doc.metrics.savesRefused += 1;
+    doc.pageNotEditable = true;
+    doc.dirty = false;
+    if (doc.debounceTimer) {
+      clearTimeout(doc.debounceTimer);
+      doc.debounceTimer = undefined;
+    }
+    this.stopSnapshotTimer(doc);
+    for (const socketId of doc.clients) {
+      const socket = this.namespace.sockets.get(socketId);
+      if (socket) socket.data.canEdit = false;
+    }
+    logger.warn('Refused Yjs save: the page is no longer editable', {
+      documentId: doc.documentId,
+      pageId: doc.pageId,
+      reason,
+    });
+    this.namespace.to(doc.documentId).emit('yjs:error', {
+      message: 'This page is no longer editable.',
+      code: 'PAGE_NOT_EDITABLE',
+    });
+  }
+
+  async saveDoc(documentId: string, reason: SaveReason): Promise<SaveOutcome> {
     const doc = this.docs.get(documentId);
-    if (!doc) return;
-    if (!doc.dirty && reason !== 'manual') return;
+    if (!doc) return 'skipped';
+    if (doc.pageNotEditable) return 'not-editable';
+    if (!doc.dirty && reason !== 'manual') return 'skipped';
 
     // Per-doc save limiter to avoid excessive writes even if misconfigured.
     if (!this.saveLimiter.allow(documentId, this.cfg.rateLimitSavesPerMin)) {
       logger.warn('Throttled Yjs save (rate limit)', { documentId, reason });
-      return;
+      return 'skipped';
     }
 
     const startedAt = Date.now();
     doc.metrics.savesAttempted += 1;
 
     try {
-      const yblocks = doc.ydoc.getArray('blocks');
-      const blocks = yblocks.toArray();
+      const blocks = readBlocks(doc.ydoc);
 
       // Same pipeline as REST autosave (issue #103 E1): keeps `content` (reader, FTS, AI search)
       // in step with the blocks and groups saves into one version per editing session.
-      await savePage(storagePageSaveStore(this.storage), doc.pageId, { blocks }, 'autosave');
+      const saved = await savePage(
+        storagePageSaveStore(this.storage),
+        doc.pageId,
+        { blocks },
+        'autosave'
+      );
+      if (!saved) {
+        this.refuseSave(doc, reason);
+        return 'not-editable';
+      }
 
       doc.dirty = false;
       doc.metrics.savesSucceeded += 1;
@@ -524,6 +674,7 @@ export class YjsCollaborationManager {
         savesFailed: doc.metrics.savesFailed,
         lastSaveDurationMs: doc.metrics.lastSaveDurationMs,
       });
+      return 'saved';
     } catch (error) {
       doc.metrics.savesFailed += 1;
       logger.error('Failed to save Yjs document snapshot to database', {
@@ -533,6 +684,7 @@ export class YjsCollaborationManager {
         error: error instanceof Error ? error.message : 'Unknown error',
         stack: error instanceof Error ? error.stack : undefined,
       });
+      return 'failed';
     }
   }
 
@@ -591,6 +743,11 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
   yjsManager = manager;
   // Sessions check page access once at join; check again when a user's access shrinks
   onPageAccessChanged((userId) => manager.revalidateUserAccess(userId));
+  onPageGrantsChanged((pageId) => manager.revalidatePageAccess(pageId));
+  // A page restored from the trash: open documents re-read it and their editors can edit again
+  onPageRestored(async (pageId) => {
+    await manager.reloadFromDatabase(pageId);
+  });
 
   logger.info('Yjs collaboration server initialized', {
     saveDebounceMs: cfg.saveDebounceMs,
@@ -601,10 +758,19 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     requireAuth: cfg.requireAuth,
   });
 
-  yjsNamespace.on('connection', (socket: Socket) => {
-    const identity = getSocketIdentity(socket, cfg);
+  // The identity is settled before the connection exists, so no event can arrive ahead of it
+  yjsNamespace.use(async (socket, next) => {
+    const identity = await getSocketIdentity(socket, cfg, storage);
     socket.data.userId = identity.userId;
     socket.data.userEmail = identity.userEmail;
+    next();
+  });
+
+  yjsNamespace.on('connection', (socket: Socket) => {
+    const identity: SocketIdentity = {
+      userId: socket.data.userId,
+      userEmail: socket.data.userEmail,
+    };
 
     const rate = createRateLimiter();
 
@@ -621,8 +787,14 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
       userEmail: identity.userEmail,
     });
 
-    // Join document
-    socket.on('yjs:join', async (data: { documentId: string; pageId: number; userId?: number }) => {
+    // Join document. Joins of one socket run one after the other, so the decisions of two joins
+    // never interleave. A socket's rights change only when a join has succeeded (see
+    // joinDocument); a refused or failed join leaves the socket as it was.
+    let joins: Promise<void> = Promise.resolve();
+    socket.on('yjs:join', (data: { documentId: string; pageId: number; userId?: number }) => {
+      joins = joins.then(() => handleJoin(data));
+    });
+    const handleJoin = async (data: { documentId: string; pageId: number; userId?: number }) => {
       try {
         const { documentId } = data;
         const parsed = parseDocumentId(documentId);
@@ -659,16 +831,27 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           return;
         }
 
-        // Get user's permission level to determine edit rights
-        const userPermission = userId ? await storage.getUserPagePermission(userId, pageId) : null;
-        const canEdit = userPermission === 'owner' || userPermission === 'editor';
+        // Clients of another document shape would write into types this server never reads.
+        if ((data as any).schema !== YJS_SCHEMA_VERSION) {
+          socket.emit('yjs:error', {
+            message: 'This page editor is out of date. Reload the page.',
+            code: 'CLIENT_OUTDATED',
+          });
+          return;
+        }
 
-        // Store permission info in socket data for later checks
-        socket.data.userId = userId;
-        socket.data.pageId = pageId;
-        socket.data.userPermission = userPermission;
-        socket.data.canEdit = canEdit;
+        // Whether the person may edit this page is decided here, for this page, and handed to the
+        // join: it is stored with the document only if the join succeeds. It is
+        // checkPagePermission(…, 'editor'), the rule the REST write routes apply, so a page
+        // REST lets the person edit is not refused here and one it denies is not accepted.
+        const canEdit = await storage.canEditPage(userId, pageId);
+        const userPermission: PermissionLevel = canEdit ? 'editor' : 'viewer';
 
+        // Join doc in manager (enforces max clients/doc and capacity)
+        const joinResult = await yjsManager!.joinDocument(socket, documentId, pageId, {
+          canEdit,
+          permission: userPermission,
+        });
         logger.info('User permission for Yjs document', {
           socketId: socket.id,
           userId,
@@ -676,12 +859,9 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           permission: userPermission,
           canEdit,
         });
-        // ===== END PERMISSION CHECK =====
 
-        // Join doc in manager (enforces max clients/doc and capacity)
-        const joinResult = await yjsManager!.joinDocument(socket, documentId, pageId);
-
-        const ydoc = yjsManager!.getDoc(documentId)!.ydoc;
+        const docState = yjsManager!.getDoc(documentId)!;
+        const ydoc = docState.ydoc;
 
         // Send current state to new client
         const stateVector = Y.encodeStateAsUpdate(ydoc);
@@ -695,11 +875,14 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
         }
         socket.emit('yjs:init', {
           stateVector: Buffer.from(stateVector).toString('base64'),
+          // What this server holds, so the client can send back only what the server lacks
+          serverStateVector: Buffer.from(Y.encodeStateVector(ydoc)).toString('base64'),
+          epoch: docState.epoch,
+          schema: YJS_SCHEMA_VERSION,
           userCount: yjsManager!.getUserCount(documentId),
           permission: joinResult.permission,
           canEdit: joinResult.canEdit,
         });
-        socket.data.documentId = documentId;
 
         logger.info('Client joined Yjs document', {
           socketId: socket.id,
@@ -709,13 +892,17 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
           permission: joinResult.permission,
         });
       } catch (error) {
+        if (error instanceof PageNotFoundError) {
+          socket.emit('yjs:error', { message: 'Page not found', code: 'PAGE_NOT_FOUND' });
+          return;
+        }
         logger.error('Error joining Yjs document:', {
           error: error instanceof Error ? error.message : 'Unknown error',
           stack: error instanceof Error ? error.stack : undefined,
         });
         socket.emit('yjs:error', { message: 'Failed to join document' });
       }
-    });
+    };
 
     // Receive updates from client
     socket.on('yjs:update', async (data: { documentId: string; update: string }) => {
@@ -727,8 +914,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
         const { documentId, update } = data;
 
-        const currentDocId = socket.data.documentId as string | undefined;
-        if (!currentDocId || currentDocId !== documentId) {
+        if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) {
           socket.emit('yjs:error', {
             message: 'Not joined to this document',
             code: 'NOT_JOINED',
@@ -738,7 +924,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
         // ===== PERMISSION CHECK =====
         // Only allow updates from users with edit permission
-        if (!socket.data.canEdit) {
+        if (!yjsManager!.canEditIn(socket, documentId)) {
           logger.warn('Blocked Yjs update from user without edit permission', {
             socketId: socket.id,
             documentId,
@@ -799,8 +985,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
         return;
       }
       const { documentId, awarenessUpdate } = data;
-      const currentDocId = socket.data.documentId as string | undefined;
-      if (!currentDocId || currentDocId !== documentId) return;
+      if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) return;
       // Broadcast awareness to other clients
       socket.to(documentId).emit('yjs:awareness', {
         socketId: socket.id,
@@ -812,20 +997,32 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     socket.on('yjs:save', async (data: { documentId: string; pageId: number }) => {
       try {
         const { documentId } = data;
-        const currentDocId = socket.data.documentId as string | undefined;
-        if (!currentDocId || currentDocId !== documentId) {
+        if (typeof documentId !== 'string' || !yjsManager!.isJoined(socket, documentId)) {
           socket.emit('yjs:saved', { success: false, error: 'Not joined' });
           return;
         }
 
         // Only allow manual save by editors/owners
-        if (!socket.data.canEdit) {
+        if (!yjsManager!.canEditIn(socket, documentId)) {
           socket.emit('yjs:saved', { success: false, error: 'Edit permission required' });
           return;
         }
 
-        await yjsManager!.saveDoc(documentId, 'manual');
-        socket.emit('yjs:saved', { success: true });
+        const outcome = await yjsManager!.saveDoc(documentId, 'manual');
+        socket.emit(
+          'yjs:saved',
+          outcome === 'saved'
+            ? { success: true }
+            : {
+                success: false,
+                error:
+                  outcome === 'not-editable'
+                    ? 'Page is no longer editable'
+                    : outcome === 'skipped'
+                      ? 'Save skipped'
+                      : 'Save failed',
+              }
+        );
       } catch (error) {
         logger.error('Error saving document:', {
           error: error instanceof Error ? error.message : 'Unknown error',
@@ -836,6 +1033,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
     // Handle disconnect
     socket.on('disconnect', () => {
+      yjsManager?.forgetSocket(socket);
       const documentId = socket.data.documentId as string | undefined;
       if (documentId) {
         yjsManager?.leaveDocument(socket);

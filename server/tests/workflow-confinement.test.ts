@@ -9,7 +9,7 @@
  * - a workflow that has no team does not run its actions;
  * - every action acts only inside the workflow's own team, whatever the trigger data names:
  *   pages and tasks of another team are not found, created objects land in the workflow's team,
- *   and notifications go only to members of the workflow team's organization.
+ *   and notifications go only to active accounts of the workflow team's organization.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -63,6 +63,11 @@ beforeEach(() => {
   storage.getWorkflowRun.mockImplementation(async () => lastRun);
   storage.createComment.mockResolvedValue({ id: 1 });
   storage.updateWikiPage.mockResolvedValue({});
+  // The tags merge answers the tags the page ends up with.
+  storage.mergePageTags.mockImplementation(async (id: number, change: { add?: string[] }) => ({
+    id,
+    tags: change.add ?? [],
+  }));
   storage.createWikiPage.mockImplementation(async (data: any) => ({ id: 100, ...data }));
   storage.createTask.mockImplementation(async (data: any) => ({ id: 200, ...data }));
   storage.updateTask.mockResolvedValue({});
@@ -73,6 +78,7 @@ beforeEach(() => {
 const noWrites = () => {
   expect(storage.createComment).not.toHaveBeenCalled();
   expect(storage.updateWikiPage).not.toHaveBeenCalled();
+  expect(storage.mergePageTags).not.toHaveBeenCalled();
   expect(storage.createWikiPage).not.toHaveBeenCalled();
   expect(storage.createTask).not.toHaveBeenCalled();
   expect(storage.updateTask).not.toHaveBeenCalled();
@@ -167,7 +173,9 @@ describe.each(['add_comment', 'add_tag', 'move_page'])('%s', (type) => {
     if (type === 'add_comment') {
       expect(storage.createComment).toHaveBeenCalledWith(expect.objectContaining({ pageId: 43 }));
     } else if (type === 'add_tag') {
-      expect(storage.updateWikiPage).toHaveBeenCalledWith(43, { tags: ['old', 'x'] });
+      // The write is the atomic tags merge on the row that was loaded and checked.
+      expect(storage.mergePageTags).toHaveBeenCalledWith(43, { add: ['x'] });
+      expect(storage.updateWikiPage).not.toHaveBeenCalled();
     } else {
       expect(storage.updateWikiPage).toHaveBeenCalledWith(43, { folder: 'moved' });
     }
@@ -218,12 +226,28 @@ describe('create_page and create_task', () => {
       { teamId: OTHER_TEAM, author: 'a@example.com' }
     );
     expect(run.status).toBe('success');
-    expect(storage.createWikiPage).toHaveBeenCalledWith(expect.objectContaining({ teamId: TEAM }));
+    expect(storage.createWikiPage).toHaveBeenCalledWith(expect.objectContaining({ teamId: TEAM }), {
+      automation: true,
+    });
   });
 
   it('create_page has a team even when the trigger carries none', async () => {
     await executeWorkflow(workflowWith({ type: 'create_page', config: { title: 'Made' } }), {});
-    expect(storage.createWikiPage).toHaveBeenCalledWith(expect.objectContaining({ teamId: TEAM }));
+    expect(storage.createWikiPage).toHaveBeenCalledWith(expect.objectContaining({ teamId: TEAM }), {
+      automation: true,
+    });
+  });
+
+  it('create_page is recorded as automation and takes no author from the trigger', async () => {
+    await executeWorkflow(workflowWith({ type: 'create_page', config: { title: 'Made' } }), {
+      teamId: TEAM,
+      author: 'someone@example.com',
+      createdByUserId: 77,
+    });
+    const [page, creator] = storage.createWikiPage.mock.calls[0];
+    expect(creator).toEqual({ automation: true });
+    expect(page).not.toHaveProperty('author');
+    expect(page).not.toHaveProperty('createdByUserId');
   });
 
   it("create_task puts the task in the workflow's team, not the trigger's", async () => {
@@ -237,51 +261,83 @@ describe('create_page and create_task', () => {
 });
 
 describe('send_notification', () => {
-  const run = (recipients: unknown[]) =>
+  const run = (config: Record<string, unknown>) =>
     executeWorkflow(
-      workflowWith({ type: 'send_notification', config: { message: 'hello', recipients } }),
+      workflowWith({ type: 'send_notification', config: { message: 'hello', ...config } }),
       { id: 1 }
     );
+  const runTo = (recipientUserIds: unknown[]) => run({ recipientUserIds });
 
   beforeEach(() => {
     storage.getTeamOrganizationId.mockResolvedValue(1);
-    storage.getMemberOrganizationId.mockImplementation(async (id: number) =>
-      id === 11 ? 1 : id === 12 ? 2 : null
+    // account 11 is active in organization 1, 12 in organization 2; 13 is unknown or inactive
+    storage.getNotificationRecipientOrganizationId.mockImplementation(async (id: number) =>
+      id === 11 || id === 14 ? 1 : id === 12 ? 2 : null
     );
   });
 
-  it("notifies members of the workflow team's organization only", async () => {
-    const result = await run([11, 12, 13]);
+  it("notifies accounts of the workflow team's organization only, from the workflow, with no sender", async () => {
+    const result = await runTo([11, 12, 13]);
     expect(storage.getTeamOrganizationId).toHaveBeenCalledWith(TEAM);
     expect(storage.createNotification).toHaveBeenCalledTimes(1);
     expect(storage.createNotification).toHaveBeenCalledWith(
-      expect.objectContaining({ recipientId: 11 })
+      expect.objectContaining({
+        recipientUserId: 11,
+        organizationId: 1,
+        senderUserId: null,
+        type: 'system',
+      })
     );
     expect(result.status).toBe('success');
   });
 
-  it('fails the action when no recipient is in the organization', async () => {
-    const result = await run([12, 13]);
+  it('skips an account that is inactive or unknown (no organization) and one of another organization', async () => {
+    const result = await runTo([12, 13]);
     expect(storage.createNotification).not.toHaveBeenCalled();
     expect(result.status).toBe('failed');
   });
 
+  it('a stored roster-id list creates nothing and fails with the stated error', async () => {
+    const result = await run({ recipients: [11, 14] });
+    expect(storage.createNotification).not.toHaveBeenCalled();
+    expect(storage.getNotificationRecipientOrganizationId).not.toHaveBeenCalled();
+    expect(result.status).toBe('failed');
+    expect(JSON.stringify(result.results)).toContain('Notification actions take recipientUserIds');
+  });
+
+  it('never reads recipients when recipientUserIds is present', async () => {
+    await run({ recipients: [14], recipientUserIds: [11] });
+    expect(storage.createNotification).toHaveBeenCalledTimes(1);
+    expect(storage.createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ recipientUserId: 11 })
+    );
+  });
+
+  it.each([[['11']], [[1.5]], [[0]], [[-3]]])(
+    'ignores the entry that is not a positive integer: %j',
+    async (ids) => {
+      const result = await runTo(ids as unknown[]);
+      expect(storage.createNotification).not.toHaveBeenCalled();
+      expect(result.status).toBe('failed');
+    }
+  );
+
   it('sends nothing when the workflow team has no organization', async () => {
     storage.getTeamOrganizationId.mockResolvedValue(null);
-    const result = await run([11]);
+    const result = await runTo([11]);
     expect(storage.createNotification).not.toHaveBeenCalled();
     expect(result.status).toBe('failed');
   });
 
   it('skips a recipient whose organization lookup fails', async () => {
-    storage.getMemberOrganizationId.mockImplementation(async (id: number) => {
+    storage.getNotificationRecipientOrganizationId.mockImplementation(async (id: number) => {
       if (id === 11) throw new Error('boom');
       return 1;
     });
-    await run([11, 14]);
+    await runTo([11, 14]);
     expect(storage.createNotification).toHaveBeenCalledTimes(1);
     expect(storage.createNotification).toHaveBeenCalledWith(
-      expect.objectContaining({ recipientId: 14 })
+      expect.objectContaining({ recipientUserId: 14 })
     );
   });
 });
@@ -299,6 +355,9 @@ describe('writes use the id of the row that was loaded and checked', () => {
       expect(storage.getWikiPage).toHaveBeenCalledWith(12);
       if (type === 'add_comment') {
         expect(storage.createComment).toHaveBeenCalledWith(expect.objectContaining({ pageId: 12 }));
+      } else if (type === 'add_tag') {
+        expect(storage.mergePageTags).toHaveBeenCalledWith(12, { add: ['x'] });
+        expect(storage.updateWikiPage).not.toHaveBeenCalled();
       } else {
         expect(storage.updateWikiPage).toHaveBeenCalledWith(12, expect.any(Object));
       }
@@ -316,4 +375,20 @@ describe('writes use the id of the row that was loaded and checked', () => {
       expect(storage.updateTask).toHaveBeenCalledWith(12, expect.any(Object));
     }
   );
+});
+
+describe('add_comment mentions', () => {
+  it('has no commenting account, so a mention token in its text becomes plain text and nobody is notified', async () => {
+    storage.getWikiPage.mockResolvedValue(page(44, TEAM));
+    const run = await executeWorkflow(
+      workflowWith({ type: 'add_comment', config: { message: 'hi [[user:5]] and [[user:6]]' } }),
+      { id: 44, teamId: TEAM }
+    );
+    expect(run.status).toBe('success');
+    expect(storage.createComment).toHaveBeenCalledWith(
+      expect.objectContaining({ pageId: 44, content: 'hi @unknown and @unknown' })
+    );
+    expect(storage.createNotification).not.toHaveBeenCalled();
+    expect(storage.createCommentWithNotifications).not.toHaveBeenCalled();
+  });
 });

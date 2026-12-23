@@ -22,7 +22,9 @@ import CalendarPageWrapper from '@/components/CalendarPageWrapper';
 import NewPage from '@/pages/new-page';
 import EditRedirect from '@/pages/edit-redirect';
 import AdminPage from '@/pages/admin';
+import OrganizationPage from '@/pages/organization';
 import Members from '@/pages/members';
+import TeamMembersPage from '@/pages/team-members';
 import FileManager from '@/pages/file-manager';
 import DashboardPage from '@/pages/dashboard';
 import TasksPage from '@/pages/tasks';
@@ -32,11 +34,13 @@ import CollaborationTest from '@/pages/collaboration-test';
 import AISearchPage from '@/pages/ai-search';
 import KnowledgeGraphPage from '@/pages/knowledge-graph';
 import TagsPage from '@/pages/tags';
+import TrashPage from '@/pages/trash';
 import AutomationPage from '@/pages/automation';
 import NotFound from '@/pages/not-found';
 import SharedPage from '@/pages/shared-page';
 import LoginPage from '@/pages/login';
 import RegisterPage from '@/pages/register';
+import JoinPage from '@/pages/join';
 import { FeatureGate } from '@/components/FeatureGate';
 import { runtimeFeatureGates } from '@/features/runtimeFeatureGates';
 
@@ -73,6 +77,11 @@ const MembersWrapper = () => {
   return <Members teamName={teamName} />;
 };
 
+const TeamMembersWrapper = () => {
+  const { teamName } = useParams();
+  return <TeamMembersPage key={teamName ?? ''} teamName={teamName} />;
+};
+
 const TasksPageWrapper = () => {
   const { teamName } = useParams();
   return <TasksPage teamName={teamName} />;
@@ -92,6 +101,12 @@ const DatabaseViewWrapper = () => {
 const TagsPageWrapper = () => {
   const { teamName } = useParams();
   return <TagsPage key={teamName ?? ''} />;
+};
+
+// The trash screen: one per workspace, so switching teams starts afresh.
+const TrashPageWrapper = () => {
+  const { teamName } = useParams();
+  return <TrashPage key={teamName ?? ''} />;
 };
 
 const HomeWrapper = () => {
@@ -157,6 +172,7 @@ function App() {
                 <Routes>
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="/register" element={<RegisterPage />} />
+                  <Route path="/join" element={<JoinPage />} />
                   <Route path="/share/:token" element={<SharedPage />} />
                   <Route element={<ProtectedRoute />}>
                     <Route element={<AppLayout />}>
@@ -182,6 +198,7 @@ function App() {
                           </FeatureGate>
                         }
                       />
+                      <Route path="/organization" element={<OrganizationPage />} />
                       <Route
                         path="/members"
                         element={
@@ -259,6 +276,14 @@ function App() {
                           </FeatureGate>
                         }
                       />
+                      <Route
+                        path="/teams/:teamName/team-members"
+                        element={
+                          <FeatureGate flag="FEATURE_TEAMS">
+                            <TeamMembersWrapper />
+                          </FeatureGate>
+                        }
+                      />
                       <Route path="/teams/:teamName/tasks" element={<TasksPageWrapper />} />
                       <Route path="/teams/:teamName/files" element={<FileManagerWrapper />} />
                       <Route
@@ -274,6 +299,8 @@ function App() {
                       <Route path="/tags/*" element={<TagsPageWrapper />} />
                       <Route path="/teams/:teamName/tags" element={<TagsPageWrapper />} />
                       <Route path="/teams/:teamName/tags/*" element={<TagsPageWrapper />} />
+                      <Route path="/trash" element={<TrashPageWrapper />} />
+                      <Route path="/teams/:teamName/trash" element={<TrashPageWrapper />} />
                       <Route path="*" element={<NotFound />} />
                     </Route>
                   </Route>

@@ -25,6 +25,9 @@ import {
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
+import { useOrganization } from '@/hooks/useOrganization';
+import { useAiRefusal } from '@/hooks/useAiRefusal';
+import { aiNoticeFor, aiRefusalCodeOf, type AiRefusalCode } from '@/lib/ai-gate';
 import { http } from '@/lib/http';
 import {
   Workflow,
@@ -51,10 +54,27 @@ interface WorkflowData {
   updatedAt: string;
 }
 
+/** A workflow write was refused because the caller may not use AI (ai_disabled, ai_not_granted). */
+class AutomationAiRefusal extends Error {
+  constructor(readonly code: AiRefusalCode) {
+    super(code);
+  }
+}
+
 export default function AutomationPage() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const { teamName } = useParams<{ teamName?: string }>();
+  // The AI summary action sends page content to the AI provider: offered only to a member granted
+  // AI in an organization with AI on; the notice says why it is not, once that is known
+  const { aiState, aiAvailable: aiEnabled } = useOrganization();
+  const aiNotice = aiNoticeFor(aiState);
+  const onAiRefusal = useAiRefusal();
+  // A write refused because AI is off or not granted: shown as that notice, nothing is saved
+  const refusalOf = async (response: Response) => {
+    const code = await aiRefusalCodeOf(response);
+    return code ? new AutomationAiRefusal(code) : null;
+  };
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [newWorkflow, setNewWorkflow] = useState({
     name: '',
@@ -88,7 +108,7 @@ export default function AutomationPage() {
         },
         body: JSON.stringify({ isActive }),
       });
-      if (!response.ok) throw new Error('Failed to toggle workflow');
+      if (!response.ok) throw (await refusalOf(response)) ?? new Error('Failed to toggle workflow');
       return response.json();
     },
     onSuccess: () => {
@@ -98,7 +118,10 @@ export default function AutomationPage() {
         description: '워크플로우 상태가 변경되었습니다.',
       });
     },
-    onError: () => {
+    onError: (error) => {
+      // The switch shows what is saved, not what was asked for
+      queryClient.invalidateQueries({ queryKey: [workflowsUrl] });
+      if (error instanceof AutomationAiRefusal) return onAiRefusal(error.code);
       toast({
         title: '오류',
         description: '워크플로우 업데이트에 실패했습니다.',
@@ -159,7 +182,7 @@ export default function AutomationPage() {
           ...(teamName ? { teamId: teamName } : {}),
         }),
       });
-      if (!response.ok) throw new Error('Failed to create workflow');
+      if (!response.ok) throw (await refusalOf(response)) ?? new Error('Failed to create workflow');
       return response.json();
     },
     onSuccess: () => {
@@ -177,7 +200,8 @@ export default function AutomationPage() {
         description: '새 워크플로우가 생성되었습니다.',
       });
     },
-    onError: () => {
+    onError: (error) => {
+      if (error instanceof AutomationAiRefusal) return onAiRefusal(error.code);
       toast({
         title: '오류',
         description: '워크플로우 생성에 실패했습니다.',
@@ -245,11 +269,17 @@ export default function AutomationPage() {
           </h1>
           <p className="text-muted-foreground mt-2">반복 작업을 자동화하고 팀 생산성을 높이세요</p>
         </div>
-        <Button className="gap-2" onClick={() => setShowCreateDialog(true)}>
+        <Button className="gap-2" disabled={!teamName} onClick={() => setShowCreateDialog(true)}>
           <Plus className="h-4 w-4" />
           워크플로우 만들기
         </Button>
       </div>
+      {!teamName && (
+        <p className="mb-6 text-sm text-muted-foreground" data-testid="automation-needs-team">
+          워크플로우는 팀에 속합니다. 새 워크플로우는 팀 워크스페이스의 자동화 화면에서 만들 수
+          있습니다.
+        </p>
+      )}
 
       {/* Workflow List */}
       {workflows && workflows.length === 0 ? (
@@ -260,13 +290,19 @@ export default function AutomationPage() {
             <p className="text-sm text-muted-foreground text-center max-w-md mb-4">
               첫 번째 자동화 워크플로우를 만들어 반복 작업을 자동화하세요.
             </p>
-            <Button onClick={() => setShowCreateDialog(true)}>워크플로우 만들기</Button>
+            <Button disabled={!teamName} onClick={() => setShowCreateDialog(true)}>
+              워크플로우 만들기
+            </Button>
           </CardContent>
         </Card>
       ) : (
         <div className="grid gap-4">
           {workflows?.map((workflow) => (
-            <Card key={workflow.id} className="hover:border-primary/50 transition-colors">
+            <Card
+              key={workflow.id}
+              data-testid="workflow-card"
+              className="hover:border-primary/50 transition-colors"
+            >
               <CardHeader>
                 <div className="flex items-start justify-between">
                   <div className="flex-1">
@@ -293,6 +329,14 @@ export default function AutomationPage() {
                   <div className="flex items-center gap-2">
                     <Switch
                       checked={workflow.isActive}
+                      // Turning an AI workflow on needs AI access; turning it off always works
+                      disabled={
+                        !workflow.isActive &&
+                        !aiEnabled &&
+                        (workflow.actions ?? []).some(
+                          (action: any) => action?.type === 'run_ai_summary'
+                        )
+                      }
                       onCheckedChange={(checked) =>
                         toggleMutation.mutate({ id: workflow.id, isActive: checked })
                       }
@@ -478,11 +522,18 @@ export default function AutomationPage() {
                   <SelectItem value="add_comment">댓글 추가</SelectItem>
                   <SelectItem value="add_tag">태그 추가</SelectItem>
                   <SelectItem value="move_page">페이지 이동</SelectItem>
-                  <SelectItem value="run_ai_summary">AI 요약 실행</SelectItem>
+                  <SelectItem value="run_ai_summary" disabled={!aiEnabled}>
+                    AI 요약 실행
+                  </SelectItem>
                   <SelectItem value="webhook">웹훅 호출</SelectItem>
                   <SelectItem value="slack_webhook">Slack 웹훅</SelectItem>
                 </SelectContent>
               </Select>
+              {aiNotice && (
+                <p className="text-xs text-muted-foreground" data-testid="automation-ai-notice">
+                  {aiNotice}
+                </p>
+              )}
             </div>
 
             {/* Action-specific config fields */}
