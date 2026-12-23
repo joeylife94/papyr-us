@@ -35,6 +35,8 @@ export interface RealtimeBodyOwner {
   onDropped: (unsaved: OfflineChanges | null) => void;
   /** The page was left and the server did not confirm storing these blocks. */
   onLeftUnsaved: (blocks: Block[]) => void;
+  /** The server stored the document. */
+  onStored: () => void;
 }
 
 export interface RealtimeBody {
@@ -42,6 +44,8 @@ export interface RealtimeBody {
   owns: () => boolean;
   /** Stores the body through the document; rejects when the server did not confirm it. */
   save: () => Promise<void>;
+  /** Something was changed that the server has not said it received. */
+  unreceived: () => boolean;
 }
 
 interface YjsCollaborationOptions {
@@ -226,6 +230,8 @@ export function useYjsCollaboration({
 
     // Set once this effect is over: the page is no longer told anything by this session
     let closed = false;
+    let left: RealtimeBodyOwner | undefined;
+    const owner = () => (closed ? left : callbacksRef.current.body);
     const session = new YjsSession(socket, {
       documentId,
       pageId,
@@ -263,6 +269,8 @@ export function useYjsCollaboration({
         console.error('[Yjs] Server error:', message);
         callbacksRef.current.onError?.(message);
       },
+      // Also after the page was left: the last save is what its lists have yet to show
+      onStored: () => owner()?.onStored(),
       onLog: (message, detail) => console.log(`[Yjs] ${message}`, ...(detail ? [detail] : [])),
     });
     sessionRef.current = session;
@@ -318,10 +326,10 @@ export function useYjsCollaboration({
       if (sessionRef.current === session) sessionRef.current = null;
       if (socketRef.current === socket) socketRef.current = null;
       // The connection stays until the last save has been answered; nothing is rendered from it
-      const owner = callbacksRef.current.body;
+      left = callbacksRef.current.body;
       closed = true;
       void session.leave().then((unsaved) => {
-        if (unsaved) owner?.onLeftUnsaved(unsaved);
+        if (unsaved) left?.onLeftUnsaved(unsaved);
         session.destroy();
         socket.disconnect();
       });
@@ -395,6 +403,8 @@ export function useYjsCollaboration({
 
   const ownsBody = useCallback(() => sessionRef.current?.hasDocument ?? false, []);
 
+  const hasUnreceived = useCallback(() => sessionRef.current?.hasUnreceived ?? false, []);
+
   return {
     ...state,
     insertBlock,
@@ -405,5 +415,6 @@ export function useYjsCollaboration({
     updateCursor,
     saveToDatabase,
     ownsBody,
+    hasUnreceived,
   };
 }

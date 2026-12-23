@@ -26,7 +26,13 @@ import { BlockEditor } from '@/components/blocks/block-editor';
 import { PageReaderBody } from '@/components/database/page-reader-body';
 import { OfflineChangesNotice } from '@/components/blocks/offline-changes-notice';
 import type { OfflineChanges, RealtimeBody } from '@/hooks/useYjsCollaboration';
-import { recordRestBody, sameBody, type RestBody } from '@/lib/body-handover';
+import {
+  confirmUnload,
+  recordRestBody,
+  sameBody,
+  throttled,
+  type RestBody,
+} from '@/lib/body-handover';
 import { normalizeBlockTree } from '@shared/block-tree';
 import { changesSince } from '@shared/yjs-blocks';
 import {
@@ -641,6 +647,17 @@ function EditablePageBody({
   // Set while a dropped document's edits are being handed back: no body save meanwhile
   const handingBackRef = useRef(false);
   const [unsavedChanges, setUnsavedChanges] = useState<OfflineChanges | null>(null);
+  // Lists and links follow realtime saves as they follow REST saves, a few seconds apart at most
+  const refreshLists = useMemo(
+    () => throttled(() => void invalidatePageLists(queryClient), 5000),
+    [queryClient]
+  );
+  // Closing the tab asks first while the document holds text the server has not received
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => confirmUnload(event, realtimeRef.current);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // Show these fields of `source` in the editor in place of what is on screen. Called when the
   // stored page differs from what the editor shows in fields the person is not writing (or after
@@ -754,6 +771,7 @@ function EditablePageBody({
       });
     },
     onLeftUnsaved: (left: Block[]) => void keepBody(left),
+    onStored: refreshLists,
   };
 
   // A restore replaced the page: drop unsent edits and show the restored state. The history

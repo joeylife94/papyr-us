@@ -34,3 +34,33 @@ export function recordRestBody(held: RestBody | null, before: Block[], next: Blo
   if (seen.length > SEEN_LIMIT) seen.splice(1, seen.length - SEEN_LIMIT);
   return { seen, mine: next };
 }
+
+/** The `beforeunload` answer while a realtime document holds body text the server does not have. */
+export function confirmUnload(
+  event: Pick<BeforeUnloadEvent, 'preventDefault' | 'returnValue'>,
+  body: { owns: () => boolean; unreceived: () => boolean } | null
+): void {
+  if (!body?.owns() || !body.unreceived()) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+/** Runs `run` now and then at most once per `wait` ms; a call in between runs when it is over. */
+export function throttled(run: () => void, wait: number): () => void {
+  let waiting = false;
+  let again = false;
+  const fire = () => {
+    run();
+    waiting = true;
+    setTimeout(() => {
+      waiting = false;
+      if (!again) return;
+      again = false;
+      fire();
+    }, wait);
+  };
+  return () => {
+    if (waiting) again = true;
+    else fire();
+  };
+}

@@ -276,15 +276,15 @@ export function BlockEditor({
   // rebuilt the document meanwhile. Before the first sync there is nothing to merge into.
   const sharedDoc = useYjs && yjsCollaboration.hasDocument;
 
-  const { ownsBody, saveToDatabase } = yjsCollaboration;
+  const { ownsBody, saveToDatabase, hasUnreceived } = yjsCollaboration;
   const realtimeHandle = realtimeBody?.handle;
   useEffect(() => {
     if (!realtimeHandle) return;
-    realtimeHandle.current = { owns: ownsBody, save: saveToDatabase };
+    realtimeHandle.current = { owns: ownsBody, save: saveToDatabase, unreceived: hasUnreceived };
     return () => {
       realtimeHandle.current = null;
     };
-  }, [realtimeHandle, ownsBody, saveToDatabase]);
+  }, [realtimeHandle, ownsBody, saveToDatabase, hasUnreceived]);
   const bodySynced =
     yjsCollaboration.isConnected && yjsCollaboration.isSynced && yjsCollaboration.canEdit;
   useEffect(() => {

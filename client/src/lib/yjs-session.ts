@@ -27,7 +27,7 @@ import {
   changesSince,
   createUndoManager,
   readBlocks,
-  type OfflineChanges,
+  type OfflineChanges as BlockChanges,
 } from '@shared/yjs-blocks';
 import { emitTextChange } from './collab-text';
 import { sameBody, type RestBody } from './body-handover';
@@ -45,7 +45,8 @@ const JOIN_REFUSALS = new Set([
 ]);
 const SAVE_TIMEOUT_MS = 15_000;
 
-export type { OfflineChanges };
+/** Edits that were not applied; `cause` when the server's document did not replace a held one. */
+export type OfflineChanges = BlockChanges & { cause?: 'changed-meanwhile' };
 
 export interface SessionOptions {
   documentId: string;
@@ -70,6 +71,8 @@ export interface SessionOptions {
    */
   onDropped?: (unsaved: OfflineChanges | null) => void;
   onOfflineChanges?: (changes: OfflineChanges) => void;
+  /** The server stored the document (a save it made itself, or one asked for here). */
+  onStored?: () => void;
   onError?: (message: string, code?: string) => void;
   onLog?: (message: string, detail?: unknown) => void;
   /** IME composition: server updates are held back while this says true, until `release()`. */
@@ -123,6 +126,11 @@ export class YjsSession {
   private joining = false;
   // Whether the person changed the document at all
   private edited = false;
+  // Updates sent and the latest of them the server has said it received (it handles them in
+  // order), and whether something was changed that has not been sent
+  private sent = 0;
+  private received = 0;
+  private offline = false;
   // Saves run one at a time: the server's answer does not say which request it is for
   private saving: Promise<void> = Promise.resolve();
 
@@ -137,6 +145,7 @@ export class YjsSession {
     socket.on('yjs:rights', this.onRights);
     socket.on('yjs:update', this.onServerUpdate);
     socket.on('yjs:error', this.onServerError);
+    socket.on('yjs:stored', this.onServerStored);
     // Already connected when the session starts: the event has passed
     if (socket.connected) this.onConnect();
   }
@@ -154,11 +163,32 @@ export class YjsSession {
     s.off('yjs:rights', this.onRights);
     s.off('yjs:update', this.onServerUpdate);
     s.off('yjs:error', this.onServerError);
+    s.off('yjs:stored', this.onServerStored);
     this.detachDoc?.();
     this.doc?.destroy();
     this.doc = null;
     this.synced = false;
   }
+
+  /** Whether closing now would lose something: a change the server has not said it received. */
+  get hasUnreceived(): boolean {
+    return this.doc !== null && (this.offline || this.received < this.sent);
+  }
+
+  private sendUpdate(update: Uint8Array) {
+    const sequence = ++this.sent;
+    this.socket.emit(
+      'yjs:update',
+      { documentId: this.options.documentId, update: bytesToBase64(update) },
+      () => {
+        this.received = Math.max(this.received, sequence);
+      }
+    );
+  }
+
+  private onServerStored = () => {
+    this.options.onStored?.();
+  };
 
   /** Whether undo and redo of the person's own edits are available (a document they may edit). */
   get canStep(): boolean {
@@ -241,8 +271,10 @@ export class YjsSession {
         if (error) reject(error);
         else resolve();
       };
-      const onSaved = (data: { success: boolean; error?: string }) =>
+      const onSaved = (data: { success: boolean; error?: string }) => {
+        if (data.success) this.options.onStored?.();
         done(data.success ? undefined : new Error(data.error || 'Save failed'));
+      };
       const timeout = setTimeout(() => done(new Error('Save timed out')), timeoutMs);
       this.socket.on('yjs:saved', onSaved);
       this.socket.emit('yjs:save', {
@@ -317,13 +349,11 @@ export class YjsSession {
           this.doc,
           data.serverStateVector ? base64ToBytes(data.serverStateVector) : undefined
         );
+        // What was sent before is either in the server's state or part of what it lacks
+        this.received = this.sent;
+        this.offline = false;
         // An update with nothing in it is two bytes long
-        if (missing.byteLength > 2 && this.canEdit) {
-          this.socket.emit('yjs:update', {
-            documentId: this.options.documentId,
-            update: bytesToBase64(missing),
-          });
-        }
+        if (missing.byteLength > 2 && this.canEdit) this.sendUpdate(missing);
       } else {
         // First join, a rebuilt document, or refused edits: start from a fresh one.
         let lost: OfflineChanges | null = null;
@@ -342,6 +372,8 @@ export class YjsSession {
           const missing = changesSince(readBlocks(this.doc), refused);
           if (missing && missing.blocks.length > 0) lost = { ...missing, removed: 0 };
         }
+        this.received = this.sent;
+        this.offline = false;
         if (lost) this.options.onOfflineChanges?.(lost);
       }
       this.epoch = data.epoch;
@@ -373,7 +405,7 @@ export class YjsSession {
       return;
     }
     const changes = changesSince(seen[0], mine);
-    if (changes) this.options.onOfflineChanges?.(changes);
+    if (changes) this.options.onOfflineChanges?.({ ...changes, cause: 'changed-meanwhile' });
   }
 
   private dropDocument() {
@@ -389,6 +421,8 @@ export class YjsSession {
     this.baseline = null;
     this.refused = null;
     this.edited = false;
+    this.offline = false;
+    this.received = this.sent;
     this.held = [];
     this.status();
     this.options.onDropped?.(unsaved);
@@ -463,11 +497,11 @@ export class YjsSession {
       // server is sent in one piece when the next `yjs:init` arrives.
       if (origin === 'server') return;
       this.edited = true;
-      if (!this.synced || !this.socket.connected) return;
-      this.socket.emit('yjs:update', {
-        documentId: this.options.documentId,
-        update: bytesToBase64(update),
-      });
+      if (!this.synced || !this.socket.connected) {
+        this.offline = true;
+        return;
+      }
+      this.sendUpdate(update);
     };
 
     // The text changes of a block reach its input before the page is rendered again (the input

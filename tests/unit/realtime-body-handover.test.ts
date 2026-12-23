@@ -6,7 +6,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { YjsSession, bytesToBase64, type SessionOptions } from '../../client/src/lib/yjs-session';
-import { recordRestBody, sameBody, type RestBody } from '../../client/src/lib/body-handover';
+import {
+  confirmUnload,
+  recordRestBody,
+  sameBody,
+  throttled,
+  type RestBody,
+} from '../../client/src/lib/body-handover';
 import { AutosaveController } from '../../client/src/lib/page-autosave-controller';
 import { YJS_SCHEMA_VERSION, readBlocks, seedBlocks, updateBlock } from '../../shared/yjs-blocks';
 import type { Block } from '../../shared/schema';
@@ -24,8 +30,10 @@ class FakeSocket {
     this.handlers.get(event)?.delete(handler);
     return this;
   }
-  emit(event: string, payload?: unknown) {
+  acks: Array<() => void> = [];
+  emit(event: string, payload?: unknown, ack?: () => void) {
     this.emitted.push([event, payload]);
+    if (ack) this.acks.push(ack);
     return this;
   }
   receive(event: string, payload?: unknown) {
@@ -106,6 +114,7 @@ describe('REST edits made before the document arrived', () => {
     init();
     expect(contents(session)).toEqual(['Someone else']);
     expect(socket.sent('yjs:update')).toHaveLength(0);
+    expect(onOfflineChanges.mock.calls[0][0].cause).toBe('changed-meanwhile');
     expect(onOfflineChanges.mock.calls[0][0].blocks.map((b: any) => b.text)).toEqual([
       'Base typed',
       'New',
@@ -257,5 +266,75 @@ describe('body comparison', () => {
     expect(sameBody(a, bare)).toBe(true);
     expect(sameBody(a, [a[1], a[0]])).toBe(false);
     expect(sameBody(a, [a[0], block('b2', 'Other', 1)])).toBe(false);
+  });
+});
+
+describe('closing the tab', () => {
+  /** Whether closing now asks for confirmation. */
+  const asks = (session: YjsSession, owns = true) => {
+    const event = { preventDefault: vi.fn(), returnValue: true as any };
+    confirmUnload(event, { owns: () => owns, unreceived: () => session.hasUnreceived });
+    expect(event.returnValue === '').toBe(event.preventDefault.mock.calls.length === 1);
+    return event.preventDefault.mock.calls.length === 1;
+  };
+
+  it('asks until the server says it received what was typed', () => {
+    const { socket, session, init } = setup();
+    init();
+    expect(asks(session)).toBe(false);
+    updateBlock(session.doc!, 'b1', { content: 'one' });
+    updateBlock(session.doc!, 'b1', { content: 'one two' });
+    expect(asks(session)).toBe(true);
+    socket.acks[0]();
+    expect(asks(session)).toBe(true);
+    socket.acks[1]();
+    expect(asks(session)).toBe(false);
+  });
+
+  it('asks while text typed without a connection is unsent, and not without it', () => {
+    const { socket, session, init } = setup();
+    init();
+    socket.drop();
+    expect(asks(session)).toBe(false);
+    updateBlock(session.doc!, 'b1', { content: 'offline' });
+    expect(asks(session)).toBe(true);
+    socket.reconnect();
+    init();
+    // What the server lacks went with the rejoin and waits for its receipt
+    expect(asks(session)).toBe(true);
+    socket.acks.at(-1)!();
+    expect(asks(session)).toBe(false);
+  });
+
+  it('never asks when no document holds the body', () => {
+    const { session, init } = setup();
+    init();
+    updateBlock(session.doc!, 'b1', { content: 'typed' });
+    expect(asks(session, false)).toBe(false);
+  });
+});
+
+describe('refreshing page lists after realtime saves', () => {
+  it('runs at once and then at most once per wait, keeping the last call', () => {
+    vi.useFakeTimers();
+    const run = vi.fn();
+    const refresh = throttled(run, 5000);
+    refresh();
+    refresh();
+    refresh();
+    expect(run).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(5000);
+    expect(run).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(20_000);
+    expect(run).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it('is told when the server says the document was stored', () => {
+    const onStored = vi.fn();
+    const { socket, init } = setup({ onStored });
+    init();
+    socket.receive('yjs:stored');
+    expect(onStored).toHaveBeenCalledTimes(1);
   });
 });
