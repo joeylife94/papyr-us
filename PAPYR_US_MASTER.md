@@ -4,7 +4,7 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '1.10'
+version: '1.11'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v1.10**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.11**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -986,3 +986,44 @@ Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt b
 - The hand-back of refused edits compares with what the person last saw, so it can also list blocks others changed meanwhile.
 - Older, unchanged: `unloadDoc` does not re-check for a join during its final save; a realtime save landing right after a version restore can overwrite it; a viewer can join a trashed page while its document is loaded.
 - Documents are still held in one process (no cross-process sharing).
+
+## 26. The Realtime Document Owns the Page Body (2026-12-23)
+
+### Changed
+
+Closes §25 known limit 1. Lead decisions: while a realtime document holds a page, only it saves the body; the REST API refuses body writes to a page whose realtime document is open. With `FEATURE_COLLABORATION` off nothing changes.
+
+| Area          | What exists now                                                                                                                                                                                                                                                                                                             |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ownership     | while the editor holds the page's realtime document (connected or reconnecting), the body is saved only through it; title, tags, folder, icon and cover stay on REST; without a document (flag off, join refused, no edit right) the body goes through REST, guarded by its base revision also with the flag on             |
+| Hand-over     | REST → realtime: the pending REST body is not sent; it is carried into the document or handed back. Realtime → REST: a dropped document re-reads the stored body and offers the difference; nothing is queued blindly                                                                                                       |
+| Server saves  | a debounced save runs no later than 10 s after the first unsaved edit; saves of one document run in order; a throttled automatic save runs when the window ends; final saves on unload are not limited; manual saves are limited per connection (10/min) and per document (30/min), and one with nothing new writes nothing |
+| Delivery      | every update is answered; one the server did not apply gets a negative answer and the browser resends what the server lacks (backoff up to 30 s); refusals for edit rights or size are handed back; a save is confirmed only when every earlier update is in it; save answers carry a request id                            |
+| REST refusal  | with the flag on, `PUT /api/pages/:id` and `/autosave` carrying `blocks` answer 409 (`realtimeOpen`) and keep the body as a version ("저장 안 됨: 실시간 편집 중인 페이지") while the page's document is open (anyone connected, unsaved changes or a save in flight)                                                       |
+| Leaving       | leaving requests one realtime save; if it is not confirmed (offline, unreceived updates), the body is written through REST on a fresh read only when nobody changed the page since, otherwise kept as a version with a notice linking to the history; closing the tab with unreceived body text asks first                  |
+| Idle document | a loaded document with nobody in it and nothing to save takes the stored page on the next join if they differ (as a reload: new epoch, row rewritten)                                                                                                                                                                       |
+
+Process: one developer package against a brief, lead decisions on the developer's open points, two independent reviews (first: two blockers — leaving while disconnected put text only into history, continuous typing exhausted the save limit; second: one blocker — leaving while another editor held the document could be overwritten without trace) with review fixes after each, re-run.
+
+### Actually Executed
+
+Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt before browser runs):
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 2921 tests **PASS**; unit — 1233 tests **PASS**;
+- browser with `FEATURE_COLLABORATION=true`: `realtime-body-save` (9, incl. two-browser and leave-while-disconnected cases), `collaboration-sync`, `collaboration-concurrent`, `security-collab-access-revocation`, `editor-toggle-indent`, `comment-block-threads` — **PASS**;
+- browser with the flag off: `gj02-document-lifecycle`, `page-save-conflict`, `gj04-version-recovery`, `comment-block-threads`, `editor-toggle-indent`, `trash-favorites-recent` — **PASS** (unchanged specs);
+- new tests failed on the previous heads before each fix.
+
+### Not Verified
+
+- the close-tab dialog and the list refresh in a real browser (unit-tested);
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- Any REST client gets 409 for a body write while anyone, viewers included, has the page's realtime document open; a document whose saves keep failing holds REST body writes off until it saves or unloads.
+- A dropped connection the server has not noticed yet still counts as connected.
+- During a rolling deploy a new browser on an old server gets no update answers, so it asks on every tab close after an edit.
+- `page-save-conflict.spec.ts` is written for flag-off saving and fails with the flag on (also on the base).
+- Older and unchanged: a person in the fallback after a full room or failed rejoin; `ACCESS_REVOKED` keeps the document; shutdown does not flush open documents; documents live in one process.
