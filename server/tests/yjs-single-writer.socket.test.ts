@@ -297,6 +297,28 @@ describe('a save the server owes', () => {
     }
   });
 
+  it('refuses another document while none that is open can make room', async () => {
+    const cfg = (manager as any).cfg;
+    const maxDocs = cfg.maxDocs;
+    const kept = await manager.getOrCreate(DOC, PAGE_ID);
+    failing = true;
+    updateBlock(kept.ydoc, 'b1', { content: 'not stored' });
+    expect(kept.dirty).toBe(true);
+    try {
+      cfg.maxDocs = 1;
+      await expect(manager.getOrCreate('page-74', PAGE_ID)).rejects.toThrow(/capacity/);
+      expect(manager.getDoc(DOC)).toBe(kept);
+      failing = false;
+      await manager.getOrCreate('page-74', PAGE_ID);
+      expect(manager.getDoc(DOC)).toBeUndefined();
+      expect(stored()).toEqual(['not stored', 'two']);
+    } finally {
+      cfg.maxDocs = maxDocs;
+      failing = false;
+      await manager.unloadDoc('page-74', 'ttl');
+    }
+  });
+
   it('does not unload a document someone joined during its last save', async () => {
     const a = browser();
     await a.ready();

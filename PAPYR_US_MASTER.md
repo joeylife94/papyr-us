@@ -1009,7 +1009,7 @@ Process: tests first; a real-restart script; one independent review of the first
 Linux container, local PostgreSQL 16, Chromium:
 
 - `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
-- server suite — 2944 tests **PASS**; unit — 1194 tests **PASS**; Layer 4 — 639 tests **PASS**;
+- server suite — 2945 tests **PASS**; unit — 1194 tests **PASS**; Layer 4 — 639 tests **PASS**;
 - new: `server/tests/yjs-single-writer.socket.test.ts`;
 - browser with `FEATURE_COLLABORATION=true`: `collaboration-sync`, `collaboration-concurrent`, `markdown-shortcuts`, `security-collab-access-revocation` — **PASS**; flag off: `comment-block-threads`, `editor-toggle-indent` — **PASS**;
 - the built server killed and restarted under two browsers (`SIGKILL` after a save, `SIGKILL` before a save, `SIGTERM`): the offline edits of both merge, one shared document afterwards; before this change three of these checks failed.

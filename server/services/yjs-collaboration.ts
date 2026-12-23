@@ -361,7 +361,7 @@ export class YjsCollaborationManager {
   }
 
   private async createDoc(documentId: string, pageId: number): Promise<DocState> {
-    this.ensureCapacityFor(documentId);
+    if (this.docs.size >= this.cfg.maxDocs) await this.makeRoomFor(documentId);
 
     // Load persisted state before attaching update listeners.
     const page = await this.storage.getWikiPage(pageId);
@@ -493,21 +493,19 @@ export class YjsCollaborationManager {
     }
   }
 
-  private ensureCapacityFor(incomingDocId: string): void {
-    if (this.docs.size < this.cfg.maxDocs) return;
-
-    // Prefer evicting docs with no active clients (LRU).
-    const candidates = Array.from(this.docs.values()).filter((d) => d.clients.size === 0);
-    if (candidates.length === 0) {
-      throw new Error(
-        `Collaboration capacity exceeded (COLLAB_MAX_DOCS=${this.cfg.maxDocs}); cannot open ${incomingDocId}`
-      );
+  private async makeRoomFor(incomingDocId: string): Promise<void> {
+    // Prefer evicting docs with no active clients (LRU), those with nothing left to save first:
+    // one that cannot be saved stays (see unloadDoc).
+    const candidates = Array.from(this.docs.values())
+      .filter((d) => d.clients.size === 0)
+      .sort((a, b) => Number(a.dirty) - Number(b.dirty) || a.lastAccessAt - b.lastAccessAt);
+    for (const victim of candidates) {
+      await this.unloadDoc(victim.documentId, 'eviction');
+      if (this.docs.size < this.cfg.maxDocs) return;
     }
-
-    // Those with nothing left to save first: one that cannot be saved stays (see unloadDoc)
-    candidates.sort((a, b) => Number(a.dirty) - Number(b.dirty) || a.lastAccessAt - b.lastAccessAt);
-    const victim = candidates[0];
-    void this.unloadDoc(victim.documentId, 'eviction');
+    throw new Error(
+      `Collaboration capacity exceeded (COLLAB_MAX_DOCS=${this.cfg.maxDocs}); cannot open ${incomingDocId}`
+    );
   }
 
   async getOrCreate(documentId: string, pageId: number): Promise<DocState> {
