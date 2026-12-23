@@ -73,16 +73,13 @@
 - 나머지 공유 영역에 조직·팀 범위 적용 (#124 X1b): 통계, 페이지 분석, 즐겨찾기, 활동 피드, 알림(REST + 실시간), 워크플로와 그 실행, 저장된 뷰, 템플릿, 업로드. 이 영역의 쓰기는 `ENFORCE_AUTH_WRITES`와 무관하게 로그인 필요
 - 조직의 AI가 꺼져 있거나 구성원이 AI 권한을 받지 않았으면 내용이 AI 제공자에게 가지 않음: 모든 AI 라우트, AI 검색 재정렬, 지식 그래프의 AI 링크, 워크플로의 AI 요약. 페이지의 AI는 페이지가 속한 조직도 따름 (#124 X1c)
 - 조직 구성원 관리의 역할 규칙과 마지막 소유자 보호를 조직 단위 잠금 안에서 판정. 내보낸 계정은 조직의 페이지·팀·알림에 접근할 수 없음 (#124 X1c)
-- GAP-007 의존성 권고 해소 (#83, #106)
+- GAP-007 의존성 권고 해소 (#83, #106, #176)
+- 팀·디렉터리 비밀번호 확인은 `ENFORCE_AUTH_WRITES`와 무관하게 로그인 필요, 라우트별로 계정당 분당 10회 제한 (#177)
 
 ### Removed
 
 - 연결되지 않은 서비스 7개: `sso.ts`, `audit-log.ts`, `rate-limiter.ts`, `microservices.ts`, `cdn.ts`, `i18n.ts`, `version-history.ts`, 그리고 `docs/i18n-guide.md` (#125)
 - 저장소에 커밋돼 있던 로컬 Playwright 산출물 (`pw-*.txt`, `pw-results.json`, `playwright-report/index.html`)
-
-### Known issues
-
-- CI 밖 레거시 브라우저 스펙 32건 실패 (#93)
 
 ---
 
