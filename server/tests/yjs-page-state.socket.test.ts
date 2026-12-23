@@ -14,6 +14,7 @@ import { io as connect, type Socket } from 'socket.io-client';
 import * as Y from 'yjs';
 import jwt from 'jsonwebtoken';
 import { YjsSession, type OfflineChanges } from '../../client/src/lib/yjs-session.js';
+import { notifyPageRestored } from '../services/page-access-events.js';
 import { insertBlock, readBlocks, seedBlocks, updateBlock } from '../../shared/yjs-blocks.js';
 
 const SECRET = 'yjs-page-state-socket-test-secret';
@@ -35,6 +36,7 @@ let pageReads = 0;
 let readGate: Promise<void> | null = null;
 let writeGate: Promise<void> | null = null;
 let stateStoreFails = false;
+const trashed = new Set<number>();
 
 const storage: any = {
   getUserAccount: async (id: number) => ({ id, email: 'editor@example.com', isActive: true }),
@@ -42,13 +44,14 @@ const storage: any = {
   canEditPage: async () => true,
   getWikiPage: async (id: number) => {
     pageReads += 1;
-    const page = pages.get(id);
+    const page = trashed.has(id) ? undefined : pages.get(id);
     const read = page ? structuredClone(page) : undefined;
     if (readGate) await readGate;
     return read;
   },
   updateWikiPage: async (id: number, data: Partial<Page>) => {
     if (writeGate) await writeGate;
+    if (trashed.has(id)) return undefined;
     const page = { ...pages.get(id)!, ...structuredClone(data) };
     pages.set(id, page);
     return page;
@@ -223,7 +226,7 @@ describe('a rebuilt document whose stored state does not read as the page does',
     expect(contents(serverDoc(3).ydoc)).toEqual(['written over REST']);
     expect(client.offline).toHaveLength(1);
     expect(client.offline[0].blocks[0].text).toBe('saved, then typed offline');
-    expect(states.has(3)).toBe(false);
+    expect(states.get(3)!.epoch).toBe(serverDoc(3).epoch);
   });
 
   it('starts over when the stored bytes are not a document', async () => {
@@ -233,7 +236,8 @@ describe('a rebuilt document whose stored state does not read as the page does',
     const client = await join(4);
     expect(client.session.epoch).not.toBe('stored-epoch');
     expect(contents(serverDoc(4).ydoc)).toEqual(['intact']);
-    expect(states.has(4)).toBe(false);
+    expect(states.get(4)!.epoch).toBe(serverDoc(4).epoch);
+    expect(storedContents(4)).toEqual(['intact']);
   });
 
   it('guard: starts over when the state holds a copy of a synced original the page does not', async () => {
@@ -254,6 +258,79 @@ describe('a rebuilt document whose stored state does not read as the page does',
     const client = await join(5);
     expect(client.session.epoch).not.toBe('stored-epoch');
     expect(readBlocks(client.session.doc!)[0].properties).toEqual({ originalBlockId: 'source' });
+  });
+});
+
+describe('a page restored from the trash while its document is not loaded', () => {
+  it('starts over, and hands back the edits refused while it was trashed', async () => {
+    addPage(13, [block('b1', 'start')]);
+    const client = await join(13);
+    await type(13, client, 'saved');
+    expect(await manager.saveDoc(documentOf(13), 'manual')).toBe('saved');
+    const epoch = client.session.epoch;
+
+    trashed.add(13);
+    await type(13, client, 'typed while trashed');
+    expect(await manager.saveDoc(documentOf(13), 'manual')).toBe('not-editable');
+    await waitFor(() => !client.session.canEdit);
+    await disconnect(13, client);
+    await unload(13);
+    trashed.delete(13);
+    await notifyPageRestored(13);
+
+    await reconnect(client);
+    expect(client.session.epoch).not.toBe(epoch);
+    expect(contents(serverDoc(13).ydoc)).toEqual(['saved']);
+    expect(contents(client.session.doc!)).toEqual(['saved']);
+    expect(client.offline).toHaveLength(1);
+    expect(client.offline[0].blocks[0].text).toBe('typed while trashed');
+    expect(pages.get(13)!.blocks[0].content).toBe('saved');
+  });
+});
+
+describe('an edit that arrives while a save is being written', () => {
+  it('is saved by the next save', async () => {
+    addPage(14, [block('b1', 'start')]);
+    const client = await join(14);
+    await type(14, client, 'in the save');
+
+    const write = gate();
+    writeGate = write.held;
+    const saving = manager.saveDoc(documentOf(14), 'manual');
+    await type(14, client, 'typed during the save');
+    write.release();
+    expect(await saving).toBe('saved');
+    expect(serverDoc(14).dirty).toBe(true);
+
+    // A periodic save writes only a document that has something to save
+    expect(await manager.saveDoc(documentOf(14), 'interval')).toBe('saved');
+    expect(pages.get(14)!.blocks[0].content).toBe('typed during the save');
+    expect(serverDoc(14).dirty).toBe(false);
+  });
+});
+
+describe('a document nobody has edited', () => {
+  it('keeps its epoch across a rebuild, and edits made offline merge', async () => {
+    addPage(15, [block('b1', 'as stored')]);
+    const client = await join(15);
+    const epoch = client.session.epoch;
+    expect(states.get(15)!.epoch).toBe(epoch);
+    await disconnect(15, client);
+    await unload(15);
+    updateBlock(client.session.doc!, 'b1', { content: 'as stored, then typed offline' });
+
+    await reconnect(client);
+    expect(client.session.epoch).toBe(epoch);
+    await waitFor(() => contents(serverDoc(15).ydoc)[0] === 'as stored, then typed offline');
+    expect(client.offline).toEqual([]);
+  });
+
+  it('guard: is not stored when its state exceeds the realtime limit', async () => {
+    addPage(16, [block('b1', 'x'.repeat(MAX_BYTES))]);
+    states.set(16, { state: Buffer.from([0, 0]), epoch: 'stored-epoch' });
+    await manager.getOrCreate(documentOf(16), 16);
+    expect(states.has(16)).toBe(false);
+    await unload(16);
   });
 });
 

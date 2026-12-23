@@ -216,6 +216,8 @@ type DocState = {
   clients: Set<string>;
   lastAccessAt: number;
   dirty: boolean;
+  /** Counts the edits, so a save knows whether one arrived after it read the document. */
+  edits: number;
   /** Set once a save found the page no longer editable: nothing more is saved until a rejoin. */
   pageNotEditable?: boolean;
   updateListener: (update: Uint8Array, origin: any) => void;
@@ -310,7 +312,9 @@ export class YjsCollaborationManager {
 
     // The stored state of this page's document keeps its identity (content and epoch) while it
     // still reads as the page does; otherwise the document starts over from the blocks.
-    const { ydoc, epoch } = await this.loadStoredDoc(pageId, seeded);
+    const { ydoc, epoch, restored } = await this.loadStoredDoc(pageId, seeded);
+    // Stored from the start, so that a client that never edits also keeps its copy across a restart
+    if (!restored) await this.storeState(pageId, Y.encodeStateAsUpdate(ydoc), epoch);
 
     const state: DocState = {
       documentId,
@@ -320,6 +324,7 @@ export class YjsCollaborationManager {
       clients: new Set(),
       lastAccessAt: Date.now(),
       dirty: false,
+      edits: 0,
       updateListener: (update: Uint8Array, origin: any) => {
         // Broadcast to all other clients in the room
         const originSocketId = typeof origin === 'string' ? origin : undefined;
@@ -358,15 +363,15 @@ export class YjsCollaborationManager {
   private async loadStoredDoc(
     pageId: number,
     seeded: Y.Doc
-  ): Promise<{ ydoc: Y.Doc; epoch: string }> {
+  ): Promise<{ ydoc: Y.Doc; epoch: string; restored: boolean }> {
     try {
       const row = await this.storage.getPageYjsState(pageId);
       if (row) {
-        const restored =
+        const stored =
           row.state.byteLength <= this.cfg.maxUpdateBytes ? restoreDoc(row.state, seeded) : null;
-        if (restored) {
+        if (stored) {
           seeded.destroy();
-          return { ydoc: restored, epoch: row.epoch };
+          return { ydoc: stored, epoch: row.epoch, restored: true };
         }
         await this.storage.deletePageYjsState(pageId);
       }
@@ -376,7 +381,7 @@ export class YjsCollaborationManager {
         error: error instanceof Error ? error.message : 'Unknown error',
       });
     }
-    return { ydoc: seeded, epoch: randomUUID() };
+    return { ydoc: seeded, epoch: randomUUID(), restored: false };
   }
 
   /**
@@ -656,6 +661,7 @@ export class YjsCollaborationManager {
     const doc = this.docs.get(documentId);
     if (!doc || doc.pageNotEditable) return;
     doc.dirty = true;
+    doc.edits += 1;
     doc.lastAccessAt = Date.now();
     this.scheduleDebouncedSave(doc);
   }
@@ -669,7 +675,12 @@ export class YjsCollaborationManager {
     // A document being created may have read the page as it was: wait for it, then reload it too
     await this.pending.get(`page-${pageId}`)?.catch(() => undefined);
     const docs = Array.from(this.docs.values()).filter((d) => d.pageId === pageId);
-    if (docs.length === 0) return 0;
+    if (docs.length === 0) {
+      // Nothing to reload: the next document of this page starts over, so that no client's copy
+      // from before the restore (with edits refused while the page was trashed) merges into it
+      await this.dropState(pageId);
+      return 0;
+    }
     const page = await this.storage.getWikiPage(pageId);
     if (!page) return 0;
     const blocks = blocksForPage(page);
@@ -750,7 +761,7 @@ export class YjsCollaborationManager {
       const blocks = readBlocks(doc.ydoc);
       // Taken with the blocks, before anything is awaited: the stored state is the one they read
       const state = Y.encodeStateAsUpdate(doc.ydoc);
-      const { epoch } = doc;
+      const { epoch, edits } = doc;
 
       // Same pipeline as REST autosave (issue #103 E1): keeps `content` (reader, FTS, AI search)
       // in step with the blocks and groups saves into one version per editing session.
@@ -765,7 +776,8 @@ export class YjsCollaborationManager {
         return 'not-editable';
       }
 
-      doc.dirty = false;
+      // An edit that arrived during the save is not in it: the document stays to be saved
+      if (doc.edits === edits) doc.dirty = false;
       doc.metrics.savesSucceeded += 1;
       doc.metrics.lastSaveAt = Date.now();
       doc.metrics.lastSaveReason = reason;

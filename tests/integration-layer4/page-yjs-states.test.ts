@@ -212,6 +212,37 @@ describe('the stored state in DBStorage', () => {
   });
 });
 
+describe('restoring a page', () => {
+  it('from the trash removes the stored state of the restored pages only', async () => {
+    const restored = await createPage('restored', 'x');
+    const other = await createPage('other', 'x');
+    await storage.savePageYjsState(restored, Buffer.from([1]), 'before');
+    await storage.savePageYjsState(other, Buffer.from([1]), 'kept');
+    await storage.trashPages([restored]);
+
+    expect(await storage.restorePages([restored])).toBe(1);
+    expect(await rowsFor(restored)).toHaveLength(0);
+    expect(await rowsFor(other)).toEqual([{ epoch: 'kept' }]);
+
+    await storage.savePageYjsState(restored, Buffer.from([1]), 'again');
+    await storage.restoreWikiPage(restored);
+    expect(await rowsFor(restored)).toHaveLength(0);
+  });
+
+  it('to an earlier version removes the stored state, also when the text is the same', async () => {
+    const pageId = await createPage('version', 'same');
+    const { rows } = await scoped.query(
+      `INSERT INTO page_versions (page_id, title, content, blocks, author, version_number)
+       SELECT id, title, content, blocks, author, 1 FROM wiki_pages WHERE id = $1 RETURNING id`,
+      [pageId]
+    );
+    await storage.savePageYjsState(pageId, Buffer.from([1]), 'before');
+
+    expect(await storage.restorePageVersion(pageId, rows[0].id)).toHaveProperty('page');
+    expect(await rowsFor(pageId)).toHaveLength(0);
+  });
+});
+
 describe('a server that restarts', () => {
   /** A saved document of a new page, and the epoch and content it had. */
   async function savedDocument(slug: string) {
@@ -243,6 +274,6 @@ describe('a server that restarts', () => {
     const doc = await startServer().getOrCreate(`page-${pageId}`, pageId);
     expect(doc.epoch).not.toBe(epoch);
     expect(readBlocks(doc.ydoc)[0].content).toBe('written over REST');
-    expect(await rowsFor(pageId)).toHaveLength(0);
+    expect(await rowsFor(pageId)).toEqual([{ epoch: doc.epoch }]);
   });
 });
