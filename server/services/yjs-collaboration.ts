@@ -106,6 +106,8 @@ function getCollabConfig(): CollabConfig {
 const SAVE_MAX_WAIT_MS = 10_000;
 /** Saves one connection may ask for in a minute; they do not count against the document's limit. */
 const MANUAL_SAVES_PER_MIN = 10;
+/** Writes of one document that all its connections together may ask for in a minute. */
+const MANUAL_SAVES_PER_DOC_PER_MIN = 30;
 
 /** Transaction origin for server-side reloads: broadcast to clients, but not a new edit to save. */
 const RELOAD_ORIGIN = 'papyrus:reload-from-db';
@@ -236,6 +238,8 @@ type DocState = {
   clients: Set<string>;
   lastAccessAt: number;
   dirty: boolean;
+  /** Set while an idle document is being checked against the page, so joins share one check. */
+  catchingUp?: Promise<void>;
   /** Set when the last client left, until the next join has checked the document against the page. */
   left?: boolean;
   /** Counts the edits, so a save knows whether one arrived after it read the document. */
@@ -345,6 +349,7 @@ export class YjsCollaborationManager {
   // Counts a socket's successful joins, so a re-check that started before a rejoin is dropped
   private joinSeq = new Map<string, number>();
   private saveLimiter = createSaveLimiter();
+  private manualLimiter = createSaveLimiter();
 
   constructor(
     private namespace: ReturnType<SocketIOServer['of']>,
@@ -603,7 +608,10 @@ export class YjsCollaborationManager {
   ): Promise<{ canEdit: boolean; permission: PermissionLevel | null }> {
     const doc = await this.getOrCreate(documentId, pageId);
     // A document nobody is in may be older than the page: another writer may have saved since
-    if (doc.left && doc.clients.size === 0 && !doc.dirty && !doc.saving) await this.catchUp(doc);
+    if (doc.catchingUp || (doc.left && doc.clients.size === 0 && !doc.dirty && !doc.saving)) {
+      doc.catchingUp ??= this.catchUp(doc).finally(() => (doc.catchingUp = undefined));
+      await doc.catchingUp;
+    }
     doc.left = false;
     doc.lastAccessAt = Date.now();
     // A new join checks the page again: the next save finds out whether it can be written
@@ -907,6 +915,12 @@ export class YjsCollaborationManager {
     try {
       // Asked for with nothing new: if the page holds what the document does, nothing is written
       if (!doc.dirty && (await this.readsAsPage(doc))) return 'saved';
+      if (
+        reason === 'manual' &&
+        !this.manualLimiter.allow(documentId, MANUAL_SAVES_PER_DOC_PER_MIN)
+      ) {
+        return 'skipped';
+      }
       doc.metrics.savesAttempted += 1;
 
       const blocks = readBlocks(doc.ydoc);
@@ -970,6 +984,8 @@ export class YjsCollaborationManager {
     // Best-effort final save if dirty before unloading.
     if (doc.dirty) {
       await this.saveDoc(documentId, reason);
+      // Someone may have joined while it was being saved: the document stays for them
+      if (doc.clients.size > 0) return;
     }
 
     if (doc.debounceTimer) clearTimeout(doc.debounceTimer);
@@ -994,6 +1010,11 @@ export class YjsCollaborationManager {
 
 // Exposed for diagnostics/testing
 let yjsManager: YjsCollaborationManager | null = null;
+
+/** Whether anyone is connected to a loaded realtime document of this page. */
+export function hasOpenDocument(pageId: number): boolean {
+  return (yjsManager?.getUserCount(`page-${pageId}`) ?? 0) > 0;
+}
 
 /** After a restore: push the restored blocks into any open collaborative document. */
 export async function reloadCollaborativeDocs(pageId: number): Promise<void> {

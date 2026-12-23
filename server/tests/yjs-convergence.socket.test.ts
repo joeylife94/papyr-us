@@ -749,7 +749,8 @@ it('saves of one document run one after the other, so the later text is what sta
     (received) => received
   );
   const second = manager!.saveDoc(DOC, 'manual');
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // A second save that did not wait for the first would have finished by the next turn
+  await new Promise((resolve) => setImmediate(resolve));
   open();
   await Promise.all([first, second]);
   expect(page.blocks[0].content).toBe('second');

@@ -80,3 +80,31 @@ it('a rate-limited update is resent and stored', async () => {
   await session.save();
   expect(page.blocks[0].content).toBe(text);
 });
+
+it('leaving right after a burst over the limit still stores all of it', async () => {
+  const token = jwt.sign({ id: 8, email: 'editor@example.com' }, SECRET, { expiresIn: '1h' });
+  const other = connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}/yjs`, {
+    transports: ['websocket'],
+    forceNew: true,
+    extraHeaders: { Authorization: `Bearer ${token}` },
+  });
+  const leaving = new YjsSession(other, {
+    documentId: `page-${PAGE_ID}`,
+    pageId: PAGE_ID,
+    onBlocksChange: () => {},
+  });
+  try {
+    await expect.poll(() => leaving.synced, { timeout: 8000 }).toBe(true);
+    let text = '';
+    for (let n = 0; n < 30; n += 1) {
+      text += 'y';
+      updateBlock(leaving.doc!, 'd1', { content: text });
+    }
+    // Leaving at once: either everything is stored, or the body is returned to be kept
+    await expect(leaving.leave()).resolves.toBeNull();
+    expect(page.blocks[0].content).toBe(text);
+  } finally {
+    leaving.destroy();
+    other.disconnect();
+  }
+}, 15_000);

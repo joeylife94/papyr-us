@@ -88,6 +88,11 @@ export interface PageSaveStore {
 export interface SaveOptions {
   /** The revision of the page the change was based on; a stale one refuses the save. */
   baseRevision?: string;
+  /**
+   * People are in the page's realtime document, which is what saves the body: a save that carries
+   * blocks is refused whole, like a stale one, and what it carried is kept as a version.
+   */
+  bodyInDocument?: boolean;
 }
 
 export interface SessionClosedEvent {
@@ -258,6 +263,10 @@ export async function savePage(
   // when the save would change nothing, so the editor never takes the current revision without
   // being shown the page it belongs to. A refused save that carries a change keeps it (and the
   // page as it is) in the history; one that carries none has no text to keep.
+  if (before && options.bodyInDocument && data.blocks !== undefined) {
+    if (changed.length > 0) await keepRefusedWrite(store, before, data);
+    throw new PageRevisionConflictError(before, true);
+  }
   if (before && baseRevision !== undefined && baseRevision !== pageRevision(before)) {
     if (changed.length > 0) await keepRefusedWrite(store, before, data);
     throw new PageRevisionConflictError(before);

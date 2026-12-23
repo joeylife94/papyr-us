@@ -8,13 +8,14 @@
  * - Permission is decided first: a viewer, an outsider or an anonymous caller never gets a 409.
  * - A base that is not a string is refused with 400 before anything is saved.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import express from 'express';
 import http from 'http';
 import jwt from 'jsonwebtoken';
 import { registerRoutes } from '../routes';
+import { featureFlags } from '../features';
 import { hasOpenEditSession, resetEditSessions, savePage } from '../services/page-save';
 import { storagePageSaveStore } from '../services/page-save';
 import {
@@ -24,6 +25,13 @@ import {
 } from '../services/page-revision';
 
 const TEST_SECRET = 'page-revision-route-test-secret';
+
+// Whether people are in the page's realtime document
+const realtime = vi.hoisted(() => ({ open: false }));
+vi.mock('../services/yjs-collaboration.js', () => ({
+  hasOpenDocument: () => realtime.open,
+  reloadCollaborativeDocs: async () => {},
+}));
 
 vi.mock('../config', () => ({
   config: {
@@ -374,5 +382,70 @@ describe('POST /api/pages/:id/versions/:versionId/restore', () => {
     expect(res.body.title).toBe('Restored');
     expect(hasOpenEditSession(PAGE)).toBe(false);
     expect(storage.restorePageVersion).toHaveBeenCalledWith(PAGE, 5);
+  });
+});
+
+describe('a body write while people are in the realtime document', () => {
+  const setFlag = (on: boolean) => {
+    (featureFlags as { FEATURE_COLLABORATION: boolean }).FEATURE_COLLABORATION = on;
+  };
+  beforeEach(() => {
+    setFlag(true);
+    realtime.open = true;
+  });
+  afterEach(() => {
+    setFlag(false);
+    realtime.open = false;
+  });
+
+  for (const [route, send] of [
+    ['autosave', autosave],
+    ['PUT', put],
+  ] as const) {
+    it(`${route} is refused whole like a stale save, and keeps what it carried`, async () => {
+      const res = await send(
+        { title: 'New title', blocks: block('mine'), baseRevision: pageRevision(stored as any) },
+        EDITOR
+      );
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'page_revision_conflict', realtimeOpen: true });
+      expect(res.body.page.content).toBe('first');
+      expect(storage.updateWikiPage).not.toHaveBeenCalled();
+    });
+  }
+
+  it('a write without blocks is saved', async () => {
+    const res = await autosave({ title: 'New title' }, EDITOR);
+    expect(res.status).toBe(200);
+    expect(storage.updateWikiPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('a body write is saved when nobody is in the document, or the flag is off', async () => {
+    realtime.open = false;
+    expect((await autosave({ blocks: block('nobody there') }, EDITOR)).status).toBe(200);
+    realtime.open = true;
+    setFlag(false);
+    expect((await autosave({ blocks: block('flag off') }, EDITOR)).status).toBe(200);
+    expect(stored.blocks[0].content).toBe('flag off');
+  });
+
+  it('is decided after permission', async () => {
+    expect((await autosave({ blocks: block('x') }, VIEWER)).status).toBe(403);
+  });
+});
+
+describe('savePage with the body held by a realtime document', () => {
+  it('keeps the refused text as a version', async () => {
+    const kept: string[] = [];
+    const store = {
+      getPage: async () => ({ ...stored }) as any,
+      updatePage: vi.fn(),
+      snapshotVersion: async (page: any) => void kept.push(page.blocks[0].content),
+    };
+    await expect(
+      savePage(store, PAGE, { blocks: block('typed') }, 'autosave', { bodyInDocument: true })
+    ).rejects.toMatchObject({ realtimeOpen: true });
+    expect(kept).toEqual(['first', 'typed']);
+    expect(store.updatePage).not.toHaveBeenCalled();
   });
 });
