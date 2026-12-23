@@ -3,8 +3,9 @@
  * drizzle/0033_add_page_yjs_states.sql and its down file, the DBStorage methods, and the
  * collaboration manager rebuilding a document over them.
  *
- *   - up creates the table as shared/schema.ts declares it, runs twice, and leaves a table that
- *     `drizzle-kit push` created first as it is; a database without wiki_pages is left alone;
+ *   - up creates the table as shared/schema.ts declares it, runs twice, and leaves a table created
+ *     first from that declaration (the statements drizzle-kit derives for push) as it is; a
+ *     database without wiki_pages is left alone;
  *   - down drops the table and nothing else, and up applies again after it;
  *   - one row per page, replaced by the next save; trashing a page keeps it, deleting the page for
  *     good removes it;
@@ -14,6 +15,7 @@
  * The tables live in their own schema so this file can run next to the other Layer 4 files.
  */
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import * as Y from 'yjs';
@@ -167,6 +169,32 @@ describe('migration 0033', () => {
     expect(await tables()).toEqual(before.filter((t) => t !== 'page_yjs_states'));
     await scoped.query(UP);
     expect(await tables()).toEqual(before);
+  });
+
+  it('leaves a table created from the schema declaration, as push creates it, as it is', async () => {
+    // The package's ESM build cannot load itself here; its CommonJS build can
+    const api: typeof import('drizzle-kit/api') = createRequire(import.meta.url)('drizzle-kit/api');
+    const schema = await import('../../shared/schema');
+    const { pageYjsStates: _declared, ...others } = schema;
+    const statements = await api.generateMigration(
+      api.generateDrizzleJson(others),
+      api.generateDrizzleJson(schema)
+    );
+    const fromMigration = { columns: await columns(), constraints: await constraints() };
+
+    await scoped.query(DOWN);
+    for (const statement of statements) {
+      await scoped.query(statement.replace(/"public"\./g, ''));
+    }
+    const fromSchema = { columns: await columns(), constraints: await constraints() };
+    expect(fromSchema).toEqual(fromMigration);
+    const oid = async () =>
+      (await scoped.query(`SELECT to_regclass('page_yjs_states')::oid AS oid`)).rows[0].oid;
+    const created = await oid();
+    await scoped.query(UP);
+
+    expect(await oid()).toBe(created);
+    expect({ columns: await columns(), constraints: await constraints() }).toEqual(fromSchema);
   });
 
   it('leaves a database without wiki_pages alone', async () => {

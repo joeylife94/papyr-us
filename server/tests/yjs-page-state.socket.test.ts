@@ -6,7 +6,7 @@
  * storage is an in-memory stand-in. A restart is simulated by unloading the document, which leaves
  * only what storage holds. Every test uses its own page.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { Server as SocketIOServer } from 'socket.io';
@@ -15,7 +15,15 @@ import * as Y from 'yjs';
 import jwt from 'jsonwebtoken';
 import { YjsSession, type OfflineChanges } from '../../client/src/lib/yjs-session.js';
 import { notifyPageRestored } from '../services/page-access-events.js';
-import { insertBlock, readBlocks, seedBlocks, updateBlock } from '../../shared/yjs-blocks.js';
+import {
+  blockMaps,
+  blockOrder,
+  createBlockMap,
+  insertBlock,
+  readBlocks,
+  seedBlocks,
+  updateBlock,
+} from '../../shared/yjs-blocks.js';
 
 const SECRET = 'yjs-page-state-socket-test-secret';
 const MAX_BYTES = 16 * 1024;
@@ -37,11 +45,17 @@ let readGate: Promise<void> | null = null;
 let writeGate: Promise<void> | null = null;
 let stateStoreFails = false;
 const trashed = new Set<number>();
+// Pages the signed-in person may read but not edit
+const readOnly = new Set<number>();
+let editChecks = 0;
 
 const storage: any = {
   getUserAccount: async (id: number) => ({ id, email: 'editor@example.com', isActive: true }),
   checkPagePermission: async () => true,
-  canEditPage: async () => true,
+  canEditPage: async (_userId: number, id: number) => {
+    editChecks += 1;
+    return !readOnly.has(id);
+  },
   getWikiPage: async (id: number) => {
     pageReads += 1;
     const page = trashed.has(id) ? undefined : pages.get(id);
@@ -70,6 +84,7 @@ let server: http.Server;
 let io: SocketIOServer;
 let baseUrl: string;
 let manager: NonNullable<typeof import('../services/yjs-collaboration.js').yjsManager>;
+let YjsCollaborationManager: typeof import('../services/yjs-collaboration.js').YjsCollaborationManager;
 const sockets: Socket[] = [];
 const sessions: YjsSession[] = [];
 
@@ -83,6 +98,7 @@ beforeAll(async () => {
   const mod = await import('../services/yjs-collaboration.js');
   mod.setupYjsCollaboration(io, storage);
   manager = mod.yjsManager!;
+  YjsCollaborationManager = mod.YjsCollaborationManager;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }, 30000);
@@ -98,6 +114,7 @@ afterEach(() => {
   readGate = null;
   writeGate = null;
   stateStoreFails = false;
+  readOnly.clear();
 });
 
 async function waitFor(accept: () => boolean, ms = 8000) {
@@ -288,6 +305,203 @@ describe('a page restored from the trash while its document is not loaded', () =
   });
 });
 
+describe('edits refused while the right to edit was lost', () => {
+  /** A page with a saved edit, whose editor then lost the right and typed; the edit is refused. */
+  async function refusedEdit(id: number) {
+    addPage(id, [block('b1', 'start')]);
+    const client = await join(id);
+    await type(id, client, 'saved');
+    expect(await manager.saveDoc(documentOf(id), 'manual')).toBe('saved');
+    const epoch = client.session.epoch;
+    readOnly.add(id);
+    await manager.revalidatePageAccess(id);
+    await waitFor(() => !client.session.canEdit);
+    updateBlock(client.session.doc!, 'b1', { content: 'refused edit' });
+    // The refusal has arrived once the server has answered it
+    await new Promise<void>((resolve) => client.socket.once('yjs:error', () => resolve()));
+    await disconnect(id, client);
+    return { client, epoch };
+  }
+
+  async function expectHandedBack(
+    id: number,
+    client: Awaited<ReturnType<typeof refusedEdit>>['client']
+  ) {
+    readOnly.delete(id);
+    await reconnect(client);
+    expect(contents(client.session.doc!)).toEqual(['saved']);
+    expect(client.offline).toHaveLength(1);
+    expect(client.offline[0].blocks[0].text).toBe('refused edit');
+    expect(contents(serverDoc(id).ydoc)).toEqual(['saved']);
+  }
+
+  it('are handed back, not merged, by the document still loaded', async () => {
+    const { client, epoch } = await refusedEdit(17);
+    await expectHandedBack(17, client);
+    expect(client.session.epoch).toBe(epoch);
+  });
+
+  it('are handed back, not merged, by the document rebuilt from its stored state', async () => {
+    const { client, epoch } = await refusedEdit(18);
+    await unload(18);
+    await expectHandedBack(18, client);
+    expect(client.session.epoch).toBe(epoch);
+  });
+
+  it('include edits made offline when the join answers without the right to edit', async () => {
+    addPage(19, [block('b1', 'saved')]);
+    const client = await join(19);
+    await disconnect(19, client);
+    await unload(19);
+    updateBlock(client.session.doc!, 'b1', { content: 'typed offline' });
+    readOnly.add(19);
+
+    await reconnect(client);
+    expect(contents(client.session.doc!)).toEqual(['saved']);
+    expect(client.offline).toHaveLength(1);
+    expect(client.offline[0].blocks[0].text).toBe('typed offline');
+  });
+});
+
+describe('a stored state that holds more than the blocks every view reads', () => {
+  const stored = [block('b1', 'as stored')];
+
+  /** A state of a page's blocks, changed by `alter`, offered to the page's next document. */
+  async function offered(id: number, alter: (doc: Y.Doc) => void) {
+    addPage(id, stored);
+    const doc = new Y.Doc();
+    seedBlocks(doc, stored);
+    alter(doc);
+    states.set(id, { state: Buffer.from(Y.encodeStateAsUpdate(doc)), epoch: 'stored-epoch' });
+    const created = await manager.getOrCreate(documentOf(id), id);
+    const result = { epoch: created.epoch, shown: contents(created.ydoc) };
+    await unload(id);
+    return result;
+  }
+
+  const blockMap = (doc: Y.Doc, id: string) => blockMaps(doc).get(id)!;
+  const cases: Array<[string, (doc: Y.Doc) => void]> = [
+    ['another root type', (doc) => doc.getText('other').insert(0, 'unseen')],
+    [
+      'an update still waiting for what it depends on',
+      (doc) => {
+        const peer = new Y.Doc();
+        const text = peer.getText('t');
+        const updates: Uint8Array[] = [];
+        peer.on('update', (update: Uint8Array) => updates.push(update));
+        text.insert(0, 'a');
+        text.insert(1, 'b');
+        Y.applyUpdate(doc, updates[1]);
+      },
+    ],
+    [
+      'a block that is not in the order',
+      (doc) => blockMaps(doc).set('loose', createBlockMap(block('loose', 'unseen'))),
+    ],
+    ['an id that is too long', (doc) => blockOrder(doc).push(['x'.repeat(201)])],
+    ['an entry that is not an id', (doc) => blockOrder(doc).push([{ note: 'unseen' } as any])],
+    [
+      'an embedded object in a text',
+      (doc) => (blockMap(doc, 'b1').get('content') as Y.Text).insertEmbed(0, { note: 'unseen' }),
+    ],
+    ['a block field no view reads', (doc) => blockMap(doc, 'b1').set('order', 'unseen')],
+    [
+      'a named entry on the order',
+      (doc) => {
+        const peer = new Y.Doc();
+        peer.getMap('blockOrder').set('note', 'unseen');
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer));
+      },
+    ],
+  ];
+
+  it.each(cases.map(([name, alter], index) => ({ name, alter, id: 30 + index })))(
+    'is not taken: $name',
+    async ({ alter, id }) => {
+      const result = await offered(id, alter);
+      expect(result.epoch).not.toBe('stored-epoch');
+      expect(result.shown).toEqual(['as stored']);
+    }
+  );
+
+  it('guard: takes a state with only the blocks, also with the id of a block that is gone', async () => {
+    expect((await offered(40, () => {})).epoch).toBe('stored-epoch');
+    expect((await offered(41, (doc) => blockOrder(doc).push(['gone']))).epoch).toBe('stored-epoch');
+  });
+});
+
+/** A state that reads as `blocks` but has grown past `bytes` with the leftovers of past edits. */
+function grownState(blocks: any[], bytes: number): Buffer {
+  const doc = new Y.Doc();
+  seedBlocks(doc, blocks);
+  const text = blockMaps(doc).get('b1')!.get('content') as Y.Text;
+  let state = Y.encodeStateAsUpdate(doc);
+  for (let writer = 1; state.byteLength <= bytes; writer += 1) {
+    for (let n = 0; n < 50; n += 1) {
+      doc.clientID = writer * 100 + n;
+      text.insert(1, 'x');
+      text.delete(1, 1);
+    }
+    state = Y.encodeStateAsUpdate(doc);
+  }
+  return Buffer.from(state);
+}
+
+describe('a stored state that has grown', () => {
+  it('is replaced when it is over half the realtime limit, though it reads as the page', async () => {
+    const blocks = [block('b1', 'small page')];
+    for (const [id, size] of [
+      [50, MAX_BYTES / 2],
+      // Over the whole limit, as after the limit was lowered
+      [51, MAX_BYTES],
+    ]) {
+      addPage(id, blocks);
+      states.set(id, { state: grownState(blocks, size), epoch: 'stored-epoch' });
+      const doc = await manager.getOrCreate(documentOf(id), id);
+      expect(doc.epoch).not.toBe('stored-epoch');
+      expect(states.get(id)!.state.byteLength).toBeLessThan(1024);
+      await unload(id);
+    }
+  });
+
+  it('is replaced when it is far larger than a fresh build of the same blocks', async () => {
+    const blocks = [block('b1', 'small page')];
+    const roomy = new YjsCollaborationManager(
+      { to: () => ({ emit: () => {} }), sockets: new Map() } as any,
+      storage,
+      { maxDocs: 10, maxUpdateBytes: 4 * 1024 * 1024 } as any
+    );
+    addPage(52, blocks);
+    // Well under half the limit, and over eight fresh builds plus 64 KiB
+    states.set(52, { state: grownState(blocks, 70 * 1024), epoch: 'stored-epoch' });
+    expect((await roomy.getOrCreate(documentOf(52), 52)).epoch).not.toBe('stored-epoch');
+
+    addPage(53, blocks);
+    states.set(53, { state: grownState(blocks, 32 * 1024), epoch: 'stored-epoch' });
+    expect((await roomy.getOrCreate(documentOf(53), 53)).epoch).toBe('stored-epoch');
+  });
+});
+
+describe('a reload while a save is being written', () => {
+  it('keeps the stored state the reload wrote', async () => {
+    addPage(54, [block('b1', 'start')]);
+    const client = await join(54);
+    await type(54, client, 'being saved');
+
+    const write = gate();
+    writeGate = write.held;
+    const saving = manager.saveDoc(documentOf(54), 'manual');
+    pages.get(54)!.blocks = [block('b1', 'restored')];
+    await manager.reloadFromDatabase(54);
+    const reloaded = serverDoc(54).epoch;
+    write.release();
+    expect(await saving).toBe('saved');
+
+    expect(states.get(54)!.epoch).toBe(reloaded);
+    expect(storedContents(54)).toEqual(['restored']);
+  });
+});
+
 describe('an edit that arrives while a save is being written', () => {
   it('is saved by the next save', async () => {
     addPage(14, [block('b1', 'start')]);
@@ -411,12 +625,14 @@ describe('two first joins at once', () => {
     const read = gate();
     readGate = read.held;
     pageReads = 0;
+    editChecks = 0;
     const a = open(10);
     const b = open(10);
-    // Both joins are inside the server: the first is reading the page, the second has had the
-    // time to start a read of its own if it were going to
-    await waitFor(() => pageReads >= 1);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Both joins are inside the server: each asks for the document right after its edit check, so
+    // one turn of the event loop after the second check both have asked
+    await vi.waitFor(() => expect(editChecks).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(pageReads).toBeGreaterThanOrEqual(1));
+    await new Promise((resolve) => setImmediate(resolve));
     read.release();
     await waitFor(() => a.session.synced && b.session.synced);
 

@@ -7,7 +7,17 @@ import { blocksForPage } from '../../shared/block-markdown.js';
 import { normalizeBlockTree } from '../../shared/block-tree.js';
 import { jsonEqual } from '../../shared/json-equal.js';
 import { randomUUID } from 'node:crypto';
-import { readBlocks, seedBlocks, YJS_SCHEMA_VERSION } from '../../shared/yjs-blocks.js';
+import {
+  BLOCK_MAPS_KEY,
+  BLOCK_ORDER_KEY,
+  blockMaps,
+  blockOrder,
+  readBlocks,
+  seedBlocks,
+  visibleBlockIds,
+  YJS_SCHEMA_VERSION,
+} from '../../shared/yjs-blocks.js';
+import { BLOCK_ID_MAX } from './comment-threads.js';
 import { verifyActiveAccessToken } from '../auth-tokens.js';
 import { config } from '../config.js';
 import type { Block } from '../../shared/schema.js';
@@ -232,17 +242,63 @@ function savedForm(blocks: Block[]) {
   return normalizeBlockTree(withoutSyncedCopies(blocks));
 }
 
+/** How much larger than a fresh build of the same blocks a stored state may be. */
+const STORED_STATE_GROWTH = 8;
+const STORED_STATE_ALLOWANCE = 64 * 1024;
+
+/** Keys of a block's map that `readBlocks` does not read back. */
+const UNREAD_BLOCK_KEYS = ['order', '__proto__', 'constructor', 'prototype'];
+
+/** A block's map as the editor writes it: all it holds is read back by every view. */
+function isPlainBlock(map: unknown): boolean {
+  if (!(map instanceof Y.Map)) return false;
+  const content = map.get('content');
+  return (
+    typeof map.get('type') === 'string' &&
+    content instanceof Y.Text &&
+    // Text only: no embedded objects and no formatting, which no view shows
+    content.toDelta().every((op: any) => typeof op.insert === 'string' && !op.attributes) &&
+    map.get('properties') instanceof Y.Map &&
+    UNREAD_BLOCK_KEYS.every((key) => !map.has(key))
+  );
+}
+
+/**
+ * Whether the document holds nothing but the block structure every view reads: the two known root
+ * types, no update still waiting for something it depends on, block ids of the accepted length in
+ * the order (an id whose block is gone is a normal leftover), and a map for no block but those.
+ */
+function holdsOnlyBlocks(ydoc: Y.Doc): boolean {
+  if (ydoc.store.pendingStructs !== null || ydoc.store.pendingDs !== null) return false;
+  for (const key of Array.from(ydoc.share.keys())) {
+    if (key !== BLOCK_ORDER_KEY && key !== BLOCK_MAPS_KEY) return false;
+  }
+  const order = blockOrder(ydoc);
+  const maps = blockMaps(ydoc);
+  // Neither root carries content of the other kind
+  if (order._map.size > 0 || maps._start !== null) return false;
+  const validId = (id: unknown) =>
+    typeof id === 'string' && id.length > 0 && id.length <= BLOCK_ID_MAX;
+  if (!order.toArray().every(validId)) return false;
+  const shown = new Set(visibleBlockIds(ydoc));
+  return Array.from(maps.keys()).every((id) => shown.has(id) && isPlainBlock(maps.get(id)));
+}
+
 /**
  * A document holding the stored `state`, or null when it cannot stand in for `seeded`, the
  * document just built from the page's blocks. It can only when both read as the same blocks: then
  * nothing has changed the page since the state was stored (whoever writes blocks, they differ),
- * or the change left the same blocks. A state holding a copy of a synced block's original is not
- * taken: saves drop such copies, so it holds what the page does not.
+ * or the change left the same blocks. A state holding anything a view does not read, or a copy of
+ * a synced block's original (saves drop such copies), is not taken: it holds what the page does not.
  */
 function restoreDoc(state: Buffer, seeded: Y.Doc): Y.Doc | null {
   const ydoc = new Y.Doc();
   try {
     Y.applyUpdate(ydoc, state);
+    if (!holdsOnlyBlocks(ydoc)) {
+      ydoc.destroy();
+      return null;
+    }
     const held = readBlocks(ydoc);
     if (
       withoutSyncedCopies(held) === held &&
@@ -367,8 +423,14 @@ export class YjsCollaborationManager {
     try {
       const row = await this.storage.getPageYjsState(pageId);
       if (row) {
-        const stored =
-          row.state.byteLength <= this.cfg.maxUpdateBytes ? restoreDoc(row.state, seeded) : null;
+        // A state close to the realtime limit, or far larger than a fresh build of the same
+        // blocks, has grown over its lifetimes: it is replaced by a compact one while joins
+        // still fit.
+        const bound = Math.min(
+          this.cfg.maxUpdateBytes / 2,
+          STORED_STATE_GROWTH * Y.encodeStateAsUpdate(seeded).byteLength + STORED_STATE_ALLOWANCE
+        );
+        const stored = row.state.byteLength <= bound ? restoreDoc(row.state, seeded) : null;
         if (stored) {
           seeded.destroy();
           return { ydoc: stored, epoch: row.epoch, restored: true };
