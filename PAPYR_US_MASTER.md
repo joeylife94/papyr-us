@@ -4,11 +4,11 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '0.95'
+version: '0.96'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0, X1a and X1b done; X1c next'
 priority: 'P1'
-last_updated: '2026-11-12'
+last_updated: '2026-12-23'
 repository: 'joeylife94/papyr-us'
 accepted_product_main_sha: '3b91e18f477e8187c4aa8c21708b6f8cf7b2f2d4'
 accepted_proof_main_sha: '1cb04799a8a1924f7697d12d64f0999dcd591fcc'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v0.95**  
+> **AUTHORITATIVE PROJECT CONTRACT — v0.96**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -48,6 +48,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 - D1 — **ACCEPTED / FROZEN**.
 - Post-D1 product surface (Issues #76, #101, #103, #111, #113, #133–#137) — **MERGED / CLOSED** (§7).
 - Issue #124 X0 / PR #125, X1a / PR #149 — **MERGED**; X1b — **DONE** with the change that carries this version (§9); Issue #124 remains **OPEN**.
+- Issue #174 / PR #176 (GAP-007 dependencies) and PR #177 (password-check routes) — **MERGED**; `main` at `f756534` runs on the Firebat host (§10).
 - Issue #72 / PR #73 (D2-01 invitations) — **DRAFT / PAUSED**; absorbed into #124 X5.
 - Phase 5 / GAP-009..012, GAP-013..015, broad v1.1 expansion — **DEFERRED**.
 - Public production deployment — **NOT REQUIRED / NOT CLAIMED**.
@@ -247,8 +248,8 @@ Phase order: X0 ✅ → X1 (X1a ✅, X1b ✅, X1c, X1d) → X2 → X3 → X5 →
 ### Open items
 
 - **Issue #124** — in progress; X1c next (§9).
-- **Issue #141** (bug) — `GET /api/analytics/popular` ranked the most-viewed pages of every team and organization. Open on `d2f092b`; fixed right after this checkpoint on the same branch (§8, follow-up). The Issue closes when that change lands.
-- **Issue #93** — 32 failing legacy browser specs outside CI; waiting on three human decisions listed on the Issue.
+- **Issue #141** — closed: `GET /api/analytics/popular` is scoped to pages the caller may list (§8, follow-up).
+- **Issue #93** — closed 2026-12-05 (PR #153): the legacy browser specs run in CI again.
 - **Issue #72 / PR #73** — D2-01 invitation draft, paused, based on `8b037a0`; absorbed into #124 X5.
 - **Design map "Next"** — database timeline view, rollups and formulas; database rows as pages; saved searches; creating synced block originals from the editor. Each needs its own contract Issue.
 
@@ -343,3 +344,30 @@ Each package was written against a brief, proven with tests that fail on the pre
 ### Exact Next Action
 
 `#124 X1c` — platform admins create organizations and name their first owner; organization management (members, roles, teams, settings); AI off by default for a new organization.
+
+## 10. Dependency Security, Password Checks and Host Deploy (2026-12-23)
+
+### Changed
+
+- Issue #174 / PR #176 (`5ecbd5e`): lockfile-only update of the runtime packages with HIGH advisories; the GAP-007 gate itself is unchanged;
+- PR #177 (`f756534`): `POST /api/teams/verify` and `POST /api/directory/verify` need a signed-in account whether or not `ENFORCE_AUTH_WRITES` is on, and each allows 10 checks a minute per account, then answers 429;
+- the Firebat host moved from `8873039` to `f756534` with `scripts/deploy-firebat.sh`, which applied migrations `0022` and `0023` there. This closes the "deploy on a real host" items left open in §8 and §9.
+
+No #124 phase is part of this change.
+
+### Actually Executed
+
+- GAP-007, CI, 7-Layer and the Firebat gate — **SUCCESS** on PR #177 head `75987ed`, whose tree is identical to `f756534`;
+- rehearsal on an isolated copy of the host's backup: migration, then sign-up, sign-in, admin access, team and page creation, and both password-check routes on the new version — **PASS**;
+- rollback rehearsal with the previous image: on the migrated schema it cannot create teams or pages; after `0023` and `0022` `.down.sql`, or on a restored backup, it can;
+- host deploy: exit 0; `/health` healthy at revision `f756534`; account, team and page counts and page contents identical before and after.
+
+### Not Verified
+
+- the `Dockerfile.firebat` image: the GAP-007 gate scans the `Dockerfile` image only; covering it is a separate decision;
+- a signed-in browser session on the host after the deploy;
+- no new buyer-facing Proof artifact; the non-claims in §3 stand.
+
+### Exact Next Action
+
+Unchanged: `#124 X1c` (§9), by owner review of its open pull request.

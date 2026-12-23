@@ -44,16 +44,13 @@
 - 인기 페이지 랭킹(`GET /api/analytics/popular`)을 호출자가 목록에서 볼 수 있는 페이지로 제한 (#141)
 - 업로드 라우트가 업로드가 만든 파일명 하나만 받음 (#151)
 - 나머지 공유 영역에 조직·팀 범위 적용 (#124 X1b): 통계, 페이지 분석, 즐겨찾기, 활동 피드, 알림(REST + 실시간), 워크플로와 그 실행, 저장된 뷰, 템플릿, 업로드. 이 영역의 쓰기는 `ENFORCE_AUTH_WRITES`와 무관하게 로그인 필요
-- GAP-007 의존성 권고 해소 (#83, #106)
+- GAP-007 의존성 권고 해소 (#83, #106, #176)
+- 팀·디렉터리 비밀번호 확인은 `ENFORCE_AUTH_WRITES`와 무관하게 로그인 필요, 라우트별로 계정당 분당 10회 제한 (#177)
 
 ### Removed
 
 - 연결되지 않은 서비스 7개: `sso.ts`, `audit-log.ts`, `rate-limiter.ts`, `microservices.ts`, `cdn.ts`, `i18n.ts`, `version-history.ts`, 그리고 `docs/i18n-guide.md` (#125)
 - 저장소에 커밋돼 있던 로컬 Playwright 산출물 (`pw-*.txt`, `pw-results.json`, `playwright-report/index.html`)
-
-### Known issues
-
-- CI 밖 레거시 브라우저 스펙 32건 실패 (#93)
 
 ---
 
