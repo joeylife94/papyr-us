@@ -211,4 +211,24 @@ describe('edits made while the connection was down', () => {
     expect(readBlocks(session.doc!).map((b) => b.content)).toEqual(['Base, typed offline']);
     expect(socket.emitted.filter(([event]) => event === 'yjs:update')).toHaveLength(1);
   });
+
+  describe('that the server refused', () => {
+    it('are handed back, not merged, when the server still has the same document', () => {
+      const { socket, session, handedOver, init } = offlineSession();
+      const server = new Y.Doc();
+      Y.applyUpdate(server, Y.encodeStateAsUpdate(session.doc!));
+      updateBlock(session.doc!, 'b1', { content: 'Base, refused' });
+      socket.receive('yjs:error', { message: 'no', code: 'EDIT_PERMISSION_REQUIRED' });
+      socket.receive('disconnect');
+      socket.receive('connect');
+      socket.emitted = [];
+      init(server, 'e1');
+
+      expect(handedOver).toEqual([
+        { blocks: [{ id: 'b1', type: 'paragraph', text: 'Base, refused' }], removed: 0 },
+      ]);
+      expect(readBlocks(session.doc!).map((b) => b.content)).toEqual(['Base']);
+      expect(socket.emitted.filter(([event]) => event === 'yjs:update')).toEqual([]);
+    });
+  });
 });

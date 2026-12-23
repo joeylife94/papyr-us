@@ -12,6 +12,7 @@ import {
   unique,
   uniqueIndex,
   foreignKey,
+  customType,
 } from 'drizzle-orm/pg-core';
 import { createInsertSchema } from 'drizzle-zod';
 import { z } from 'zod';
@@ -299,6 +300,22 @@ export const pageLinks = pgTable(
     index('idx_page_links_target').on(table.targetPageId),
   ]
 );
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType: () => 'bytea',
+});
+
+// The stored state of a page's realtime document (drizzle/0033_add_page_yjs_states.sql): a cache
+// that keeps the document's identity across restarts. Only the collaboration server reads it; it
+// is never sent to clients and grants no access.
+export const pageYjsStates = pgTable('page_yjs_states', {
+  pageId: integer('page_id')
+    .primaryKey()
+    .references(() => wikiPages.id, { onDelete: 'cascade' }),
+  state: bytea('state').notNull(),
+  epoch: text('epoch').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 // Page version history
 export const pageVersions = pgTable('page_versions', {

@@ -3,6 +3,7 @@ import {
   wikiPages,
   pageLinks,
   pageVersions,
+  pageYjsStates,
   pageViews,
   type WikiPage,
   type NewPage,
@@ -515,6 +516,32 @@ export class DBStorage {
     return result[0];
   }
 
+  /**
+   * The stored realtime document state of a page (a cache; see services/yjs-collaboration.ts).
+   * It carries no access rule of its own: the caller has decided access to the page.
+   */
+  async getPageYjsState(pageId: number): Promise<{ state: Buffer; epoch: string } | undefined> {
+    const [row] = await this.db
+      .select({ state: pageYjsStates.state, epoch: pageYjsStates.epoch })
+      .from(pageYjsStates)
+      .where(eq(pageYjsStates.pageId, pageId));
+    return row;
+  }
+
+  async savePageYjsState(pageId: number, state: Buffer, epoch: string): Promise<void> {
+    await this.db
+      .insert(pageYjsStates)
+      .values({ pageId, state, epoch })
+      .onConflictDoUpdate({
+        target: pageYjsStates.pageId,
+        set: { state, epoch, updatedAt: sql`now()` },
+      });
+  }
+
+  async deletePageYjsState(pageId: number): Promise<void> {
+    await this.db.delete(pageYjsStates).where(eq(pageYjsStates.pageId, pageId));
+  }
+
   async getWikiPageBySlug(slug: string): Promise<WikiPage | undefined> {
     const result = await this.db
       .select()
@@ -852,6 +879,9 @@ export class DBStorage {
         .where(eq(wikiPages.id, pageId))
         .returning();
       await this.writePageLinks(tx, pageId, restored.content);
+      // A client's copy of the realtime document from before the restore must not merge into the
+      // restored page: the stored state goes with the restore (an open document is stored anew).
+      await tx.delete(pageYjsStates).where(eq(pageYjsStates.pageId, pageId));
       return { page: restored as WikiPage };
     });
   }
@@ -1069,12 +1099,15 @@ export class DBStorage {
   }
 
   async restoreWikiPage(id: number): Promise<WikiPage | undefined> {
-    const result = await this.db
-      .update(wikiPages)
-      .set({ deletedAt: null })
-      .where(eq(wikiPages.id, id))
-      .returning();
-    return result[0];
+    return this.db.transaction(async (tx: any) => {
+      const result = await tx
+        .update(wikiPages)
+        .set({ deletedAt: null })
+        .where(eq(wikiPages.id, id))
+        .returning();
+      await tx.delete(pageYjsStates).where(eq(pageYjsStates.pageId, id));
+      return result[0];
+    });
   }
 
   /**
@@ -1527,12 +1560,17 @@ export class DBStorage {
 
   async restorePages(ids: number[]): Promise<number> {
     if (ids.length === 0) return 0;
-    const result = await this.db
-      .update(wikiPages)
-      .set({ deletedAt: null })
-      .where(inArray(wikiPages.id, ids))
-      .returning({ id: wikiPages.id });
-    return result.length;
+    // A restored page's realtime document starts over (see restorePageVersion): its stored state
+    // goes in the same transaction, whether or not a collaboration server is running.
+    return this.db.transaction(async (tx: any) => {
+      const result = await tx
+        .update(wikiPages)
+        .set({ deletedAt: null })
+        .where(inArray(wikiPages.id, ids))
+        .returning({ id: wikiPages.id });
+      await tx.delete(pageYjsStates).where(inArray(pageYjsStates.pageId, ids));
+      return result.length;
+    });
   }
 
   async getReadableTags(userId: number): Promise<Tag[]> {

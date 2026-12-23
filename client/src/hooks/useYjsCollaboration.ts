@@ -76,7 +76,8 @@ function getUserColor(userId: string): string {
  * state is merged into it and what the server lacks is sent back, so edits made while
  * disconnected merge. With another epoch (the server rebuilt the document) the held document is
  * not a replica of the server's, so a fresh one replaces it, and edits made offline are reported
- * through `onOfflineChanges` instead of being merged or lost.
+ * through `onOfflineChanges` instead of being merged or lost. Edits the server refused are never
+ * merged, whatever the epoch: the document starts over and they are reported the same way.
  */
 export function useYjsCollaboration({
   pageId,
