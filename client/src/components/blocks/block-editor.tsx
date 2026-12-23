@@ -1,4 +1,14 @@
-import React, { useState, useCallback, useEffect, useId, useMemo, useRef } from 'react';
+import React, {
+  useState,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from 'react';
+import type { SaveState } from '@/lib/yjs-session';
+import { joinChanges, takeHandedBack } from '@/lib/unsent-edits';
 import { Block, BlockType, blockTypes } from '@shared/schema';
 import { HeadingBlock } from './heading-block';
 import { ParagraphBlock } from './paragraph-block';
@@ -76,9 +86,23 @@ import { useFeatureFlags } from '@/features/FeatureFlagsContext';
 import { SlashCommandMenu } from './slash-command-menu';
 import { InlineFormattingToolbar } from './inline-formatting-toolbar';
 
+/** How a page's body is saved while this browser holds its shared document. */
+export interface SharedSaving {
+  state: SaveState;
+  /** Stores the page now; false when it does not hold everything typed so far. */
+  flush: () => Promise<boolean>;
+  /** Whether edits exist only in this tab. */
+  hasUnsent: () => boolean;
+}
+
 interface BlockEditorProps {
   blocks: Block[];
-  onChange: (blocks: Block[]) => void;
+  /** `shared`: the change is in the shared document, whose server saves it. */
+  onChange: (blocks: Block[], shared?: boolean) => void;
+  /** Called when the shared document takes over saving the body, and as its state changes. */
+  onSharedSaving?: (saving: SharedSaving | null) => void;
+  /** The bodies the page's own autosave sent last, and those known to be stored. */
+  ownSaves?: () => { own: Block[][]; stored: Block[][] };
   teamName?: string;
   pageId?: number;
   /** AI actions are allowed on this page (default true: a page being created is the caller's own). */
@@ -115,6 +139,8 @@ const BULLETS = ['•', '◦', '▪'];
 export function BlockEditor({
   blocks: blocksProp,
   onChange,
+  onSharedSaving,
+  ownSaves,
   teamName,
   pageId,
   aiOfferedOnPage = true,
@@ -243,7 +269,13 @@ export function BlockEditor({
   const collaborationEnabled = flags.FEATURE_COLLABORATION && !!pageId && !!userId && !!userName;
 
   // Edits that were made offline and could not be applied to a rebuilt shared document
-  const [offlineChanges, setOfflineChanges] = useState<OfflineChanges | null>(null);
+  const [offlineChanges, setOfflineChanges] = useState<OfflineChanges | null>(() =>
+    pageId ? takeHandedBack(pageId) : null
+  );
+
+  // The blocks this editor opened with: what differs when the shared document arrives was typed
+  // before it, and is merged into it
+  const openedWith = useRef(blocks);
 
   // Yjs CRDT-based collaboration (new, conflict-free)
   const yjsCollaboration = useYjsCollaboration({
@@ -251,7 +283,8 @@ export function BlockEditor({
     userId,
     userName,
     enabled: collaborationEnabled && useYjs,
-    onBlocksChange: onChange,
+    onBlocksChange: (next) => onChange(next, true),
+    earlyEdits: () => ({ from: openedWith.current, to: blocks, ...ownSaves?.() }),
     onUsersChange: (users) => {
       console.log('[Yjs] Users changed:', users);
     },
@@ -261,12 +294,23 @@ export function BlockEditor({
     onError: (error) => {
       console.error('[Yjs] Collaboration error:', error);
     },
-    onOfflineChanges: setOfflineChanges,
+    // What was handed back earlier and not dismissed stays listed
+    onOfflineChanges: (changes) =>
+      setOfflineChanges((before) => (before ? joinChanges(before, changes) : changes)),
   });
   // Edits go to the shared document as soon as this browser holds one, also while the connection
   // is down: they merge when it returns, or are handed back (offlineChanges) if the server has
   // rebuilt the document meanwhile. Before the first sync there is nothing to merge into.
   const sharedDoc = useYjs && yjsCollaboration.hasDocument;
+
+  const { saveState, flushSaved, hasUnsent } = yjsCollaboration;
+  const onSharedSavingRef = useRef(onSharedSaving);
+  onSharedSavingRef.current = onSharedSaving;
+  useLayoutEffect(() => {
+    onSharedSavingRef.current?.(
+      sharedDoc ? { state: saveState, flush: flushSaved, hasUnsent } : null
+    );
+  }, [sharedDoc, saveState, flushSaved, hasUnsent]);
 
   // The caret after the person's edit of this block's text, so a repeated text is edited at the
   // caret (see diffText).

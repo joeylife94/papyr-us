@@ -74,6 +74,8 @@ export function usePageAutosave(
   const actions = useMemo(
     () => ({
       queue: controller.queue.bind(controller),
+      handOver: controller.handOver.bind(controller),
+      sentBlocks: controller.sentBlocks.bind(controller),
       flush: controller.flush.bind(controller),
       flushSaved: controller.flushSaved.bind(controller),
       reset: controller.reset.bind(controller),

@@ -788,3 +788,85 @@ describe('flushSaved', () => {
     expect(ctl.getSnapshot().status).toBe('conflict');
   });
 });
+
+describe('a field saved elsewhere (the body, by the shared document)', () => {
+  const blocks = [{ id: 'b1', type: 'paragraph', content: 'x' }] as any;
+
+  it('is taken out of what waits to be saved, and the rest is still sent', async () => {
+    const ctl = controller();
+    answers.push(() => savedAnswer('r2'));
+    ctl.queue({ blocks, title: 'T' });
+    ctl.handOver('blocks', true);
+    await ctl.flush();
+    expect(saves()).toHaveLength(1);
+    expect(saves()[0].body).toEqual({ title: 'T', baseRevision: 'r1' });
+  });
+
+  it('leaves nothing to save when it was all that waited', async () => {
+    const ctl = controller();
+    ctl.queue({ blocks });
+    ctl.handOver('blocks', true);
+    expect(ctl.hasPendingEdits).toBe(false);
+    expect(ctl.getSnapshot().status).toBe('idle');
+    await ctl.flush();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('is not sent again when the save that was on its way fails', async () => {
+    const ctl = controller();
+    let fail!: (e: Error) => void;
+    answers.push(() => new Promise<Response>((_resolve, reject) => (fail = reject)));
+    ctl.queue({ blocks });
+    const sending = ctl.flush();
+    ctl.handOver('blocks', true);
+    fail(new Error('gone'));
+    await sending;
+    expect(ctl.hasPendingEdits).toBe(false);
+    expect(saves()).toHaveLength(1);
+  });
+
+  it('closes a conflict that was only about it, and the rest saves again', async () => {
+    const ctl = controller();
+    answers.push(
+      () => conflictAnswer(stored('r2', rev('x', 'b2'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ blocks });
+    await ctl.flush();
+    expect(ctl.getSnapshot().conflict).not.toBeNull();
+    ctl.handOver('blocks', true);
+    expect(ctl.getSnapshot().conflict).toBeNull();
+    ctl.queue({ title: 'T' });
+    await ctl.flush();
+    expect(saves()[1].body).toEqual({ title: 'T', baseRevision: 'r2' });
+  });
+
+  it('is never adopted from, or a conflict with, the stored page', async () => {
+    const ctl = controller();
+    const adopted: string[][] = [];
+    ctl.handlers = {
+      adopt: (_page, fields) => adopted.push([...fields]),
+      writing: () => ['blocks'],
+    };
+    ctl.handOver('blocks', true);
+    answers.push(
+      () => conflictAnswer(stored('r2', rev('x', 'b2'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ folder: 'a' });
+    await ctl.flushSaved();
+    expect(ctl.getSnapshot().conflict).toBeNull();
+    expect(adopted.flat()).not.toContain('blocks');
+  });
+
+  it('is known by the versions this editor sent', async () => {
+    const ctl = controller();
+    answers.push(() => Promise.reject(new Error('offline')));
+    ctl.queue({ blocks });
+    await ctl.flush();
+    expect(ctl.sentBlocks()).toEqual({ own: [blocks], stored: [] });
+    answers.push(() => savedAnswer('r2'));
+    await ctl.flush();
+    expect(ctl.sentBlocks().stored).toEqual([blocks]);
+  });
+});

@@ -104,3 +104,91 @@ test('two editors share edits in real time and the save keeps them', async ({
   await api.delete(`/api/pages/${pageId}`).catch(() => {});
   await api.dispose();
 });
+
+test('with the shared document open, the body has one way to the page', async ({
+  browser,
+  request,
+}) => {
+  const flags = await (await request.get('/api/features')).json();
+  if (process.env.CI) expect(flags.FEATURE_COLLABORATION).toBe(true);
+  else test.skip(!flags.FEATURE_COLLABORATION, 'FEATURE_COLLABORATION is disabled on this server');
+
+  const user = await registerTestUser(request, 'one-writer');
+  const api = await createAuthenticatedApiContext(user.email, user.password);
+  const slug = `one-writer-${Date.now()}`;
+  const created = await api.post('/api/pages', {
+    data: {
+      title: 'One writer',
+      slug,
+      content: 'one\n\ntwo',
+      folder: 'docs',
+      author: 'u',
+      tags: [],
+    },
+  });
+  expect(created.status()).toBe(201);
+  const pageId = (await created.json()).id;
+  const stored = async () =>
+    (await (await api.get(`/api/pages/${pageId}`)).json()).content as string;
+
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  // Chromium keeps open WebSockets when a context goes offline, so they are cut here
+  let offline = false;
+  const cut: Array<() => void> = [];
+  await context.routeWebSocket(/\/socket\.io\//, (ws) => {
+    if (offline) return void ws.close();
+    const server = ws.connectToServer();
+    cut.push(() => {
+      void server.close();
+      void ws.close();
+    });
+  });
+  const autosaved: string[][] = [];
+  page.on('request', (r) => {
+    if (r.url().endsWith('/autosave')) autosaved.push(Object.keys(r.postDataJSON()));
+  });
+  const synced = page.waitForEvent('console', (m) =>
+    m.text().startsWith('[Yjs] Document initialized')
+  );
+  await loginPageWithCookies(page, user.email, user.password);
+  await page.goto(`/page/${slug}`);
+  await synced;
+  const block = (index: number) => page.locator('[data-block-row] textarea').nth(index);
+  const status = page.locator('header').getByRole('status');
+
+  // "Saved" means the page holds it
+  await block(0).fill('one, typed');
+  await expect(status).toHaveText('저장됨', { timeout: 15_000 });
+  expect(await stored()).toBe('one, typed\n\ntwo');
+
+  // Without a connection the person is told, and what they typed is saved when it returns
+  offline = true;
+  await context.setOffline(true);
+  cut.splice(0).forEach((close) => close());
+  await expect(page.getByText('Yjs 연결 끊김')).toBeVisible({ timeout: 40_000 });
+  await block(1).fill('two, offline');
+  await expect(status).toHaveText('저장되지 않음 · 서버에 연결되면 저장됩니다');
+  offline = false;
+  await context.setOffline(false);
+  await expect(status).toHaveText('저장됨', { timeout: 30_000 });
+  expect(await stored()).toBe('one, typed\n\ntwo, offline');
+
+  // The other fields still go through autosave, and never carry the body
+  await page.getByTestId('page-title').fill('One writer, renamed');
+  await expect.poll(() => autosaved.length, { timeout: 15_000 }).toBeGreaterThan(0);
+  expect(autosaved.flat()).not.toContain('blocks');
+
+  // Leaving the page inside the app while the realtime connection is down loses nothing
+  offline = true;
+  cut.splice(0).forEach((close) => close());
+  await expect(page.getByText('Yjs 연결 끊김')).toBeVisible();
+  await block(1).fill('two, left behind');
+  await expect(status).toHaveText('저장되지 않음 · 서버에 연결되면 저장됩니다');
+  await page.getByRole('link', { name: '문서', exact: true }).first().click();
+  await expect(page.getByTestId('page-title')).toHaveCount(0);
+  offline = false;
+  await expect.poll(stored, { timeout: 30_000 }).toBe('one, typed\n\ntwo, left behind');
+  await context.close();
+  await api.dispose();
+});

@@ -24,11 +24,19 @@ The server persists **snapshots of a document’s blocks** using two triggers:
 
 Additionally, a **per-doc save rate limit** caps how often a document can be saved (even under heavy typing).
 
+On `/yjs` the server is the only writer of the page's body while a browser holds the shared document (the browser's autosave keeps the other fields), so a save it did not make is owed:
+
+- an edit waits at most `COLLAB_SAVE_MAX_WAIT_MS`, also when nobody pauses;
+- a failed or throttled save is tried again after `COLLAB_SAVE_RETRY_MS`;
+- the document is saved when the last person leaves and when the process is asked to stop (`SIGTERM`);
+- a document that could not be saved stays in memory;
+- each update is answered (`yjs:ack`) and `yjs:stored` says up to which edit the page is stored; the editor shows "저장됨" only then.
+
 ### Logging / metrics
 
 Each doc/session logs saves with per-doc counters (attempted/succeeded/failed) and the save reason:
 
-- `reason: debounce | interval | ttl | eviction | manual` (Yjs also supports `manual` saves)
+- `reason: debounce | interval | ttl | eviction | shutdown | manual` (Yjs also supports `manual` saves)
 
 ## Document lifecycle
 
@@ -81,7 +89,9 @@ These env vars apply to **both** collaboration paths unless noted.
 
 - `COLLAB_SAVE_DEBOUNCE_MS` (default: `3000`)
 - `COLLAB_SNAPSHOT_INTERVAL_MS` (default: `60000`)
-- `COLLAB_RATE_LIMIT_SAVES_PER_MIN` (default: `6`)
+- `COLLAB_SAVE_MAX_WAIT_MS` (default: `10000`): the longest an edit waits for a pause in typing
+- `COLLAB_SAVE_RETRY_MS` (default: `5000`): the wait after a failed or throttled save
+- `COLLAB_RATE_LIMIT_SAVES_PER_MIN` (default: `30`)
 
 ### Lifecycle
 

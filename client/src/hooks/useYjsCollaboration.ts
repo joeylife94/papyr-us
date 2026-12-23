@@ -11,7 +11,14 @@ import {
   type BlockPatch,
 } from '@shared/yjs-blocks';
 import { isComposing, watchComposition } from '@/lib/collab-text';
-import { YjsSession, type OfflineChanges } from '@/lib/yjs-session';
+import {
+  YjsSession,
+  type OfflineChanges,
+  type SaveState,
+  type SessionOptions,
+} from '@/lib/yjs-session';
+import { refreshSession } from '@/lib/http';
+import { leaveSession } from '@/lib/unsent-edits';
 import { editTree as editTreeIn, moveBlockRange } from '@/lib/yjs-block-ops';
 import type { SubtreeMove } from '@/lib/block-order';
 import { normalizeBlockTree } from '@shared/block-tree';
@@ -36,6 +43,8 @@ interface YjsCollaborationOptions {
   onError?: (error: string) => void;
   /** The server started a new incarnation of the document and edits made offline were not applied. */
   onOfflineChanges?: (changes: OfflineChanges) => void;
+  /** What was typed before the first document arrived (see YjsSession). */
+  earlyEdits?: SessionOptions['earlyEdits'];
 }
 
 interface YjsCollaborationState {
@@ -45,6 +54,8 @@ interface YjsCollaborationState {
   isSynced: boolean;
   /** A shared document exists in this browser (it stays after a disconnect, edits go to it). */
   hasDocument: boolean;
+  /** Where this browser's edits are (see YjsSession). */
+  saveState: SaveState;
   users: User[];
 }
 
@@ -89,12 +100,14 @@ export function useYjsCollaboration({
   onUserCountChange,
   onError,
   onOfflineChanges,
+  earlyEdits,
 }: YjsCollaborationOptions) {
   const [state, setState] = useState<YjsCollaborationState>({
     isConnected: false,
     userCount: 0,
     isSynced: false,
     hasDocument: false,
+    saveState: 'idle',
     users: [],
   });
 
@@ -111,6 +124,7 @@ export function useYjsCollaboration({
     onUserCountChange,
     onError,
     onOfflineChanges,
+    earlyEdits,
   });
   callbacksRef.current = {
     onBlocksChange,
@@ -118,6 +132,7 @@ export function useYjsCollaboration({
     onUserCountChange,
     onError,
     onOfflineChanges,
+    earlyEdits,
   };
 
   const documentId = `page-${pageId}`;
@@ -135,7 +150,14 @@ export function useYjsCollaboration({
         !prev.hasDocument &&
         prev.users.length === 0
           ? prev
-          : { isConnected: false, userCount: 0, isSynced: false, hasDocument: false, users: [] }
+          : {
+              isConnected: false,
+              userCount: 0,
+              isSynced: false,
+              hasDocument: false,
+              saveState: 'idle',
+              users: [],
+            }
       );
       return;
     }
@@ -191,6 +213,7 @@ export function useYjsCollaboration({
     });
     socketRef.current = socket;
 
+    let shownDocument = false;
     const session = new YjsSession(socket, {
       documentId,
       pageId,
@@ -201,20 +224,32 @@ export function useYjsCollaboration({
         // A change from elsewhere is rendered before anything else can happen, so the next
         // keystroke is always made against the text on screen. The person's own edits render
         // with the event that made them.
-        if (origin === 'local') callbacksRef.current.onBlocksChange(blocks);
+        // (Text typed before the document arrived is merged while it is not in use yet: rendered
+        // at once too.)
+        if (origin === 'local' && shownDocument) callbacksRef.current.onBlocksChange(blocks);
         else flushSync(() => callbacksRef.current.onBlocksChange(blocks));
       },
       onStatus: ({ connected, synced, hasDocument, userCount }) => {
-        setState((prev) => ({
-          ...prev,
-          isConnected: connected,
-          isSynced: synced,
-          hasDocument,
-          userCount: userCount ?? prev.userCount,
-        }));
+        const show = () =>
+          setState((prev) => ({
+            ...prev,
+            isConnected: connected,
+            isSynced: synced,
+            hasDocument,
+            userCount: userCount ?? prev.userCount,
+          }));
+        // Who saves the body changes with `hasDocument`: rendered at once, so that no keystroke
+        // falls between the two. (Not in the effect that starts the session: React is rendering.)
+        if (hasDocument !== shownDocument) {
+          shownDocument = hasDocument;
+          flushSync(show);
+        } else show();
         if (userCount !== undefined) callbacksRef.current.onUserCountChange?.(userCount);
       },
       onOfflineChanges: (changes) => callbacksRef.current.onOfflineChanges?.(changes),
+      onSaveState: (saveState) => setState((prev) => ({ ...prev, saveState })),
+      earlyEdits: () => callbacksRef.current.earlyEdits?.() ?? null,
+      refreshAuth: refreshSession,
       onError: (message) => {
         console.error('[Yjs] Server error:', message);
         callbacksRef.current.onError?.(message);
@@ -271,10 +306,10 @@ export function useYjsCollaboration({
       document.removeEventListener('beforeinput', onBeforeInput, true);
       document.removeEventListener('keydown', onKeyDown);
       stopWatchingComposition();
-      session.destroy();
+      // Edits the server does not have yet are still sent after the page is gone
+      leaveSession(session, socket, pageId);
       if (sessionRef.current === session) sessionRef.current = null;
       if (socketRef.current === socket) socketRef.current = null;
-      socket.disconnect();
       setState((prev) => ({ ...prev, hasDocument: false, isSynced: false, isConnected: false }));
     };
   }, [enabled, pageId, documentId]);
@@ -337,40 +372,23 @@ export function useYjsCollaboration({
     }
   }, []);
 
-  // Manual save to database
-  const saveToDatabase = useCallback(() => {
-    const socket = socketRef.current;
-    if (!socket) return Promise.reject(new Error('Not connected'));
+  // Store the page now, with everything typed so far; false when it could not be
+  const flushSaved = useCallback(
+    () => sessionRef.current?.flushSaved() ?? Promise.resolve(true),
+    []
+  );
 
-    return new Promise<void>((resolve, reject) => {
-      const SAVE_TIMEOUT_MS = 15_000;
-      const timeout = setTimeout(() => {
-        socket.off('yjs:saved', handler);
-        reject(new Error('Save timed out after 15s'));
-      }, SAVE_TIMEOUT_MS);
-
-      const handler = (data: { success: boolean; error?: string }) => {
-        clearTimeout(timeout);
-        if (data.success) {
-          resolve();
-        } else {
-          reject(new Error(data.error || 'Save failed'));
-        }
-      };
-
-      socket.emit('yjs:save', { documentId, pageId });
-      socket.once('yjs:saved', handler);
-    });
-  }, [documentId, pageId]);
+  const hasUnsent = useCallback(() => sessionRef.current?.hasUnsent ?? false, []);
 
   return {
     ...state,
+    hasUnsent,
     insertBlock,
     updateBlock,
     deleteBlock,
     moveBlocks,
     editTree,
     updateCursor,
-    saveToDatabase,
+    flushSaved,
   };
 }

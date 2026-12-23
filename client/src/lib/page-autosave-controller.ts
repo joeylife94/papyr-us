@@ -188,6 +188,9 @@ export class AutosaveController {
   private known: FieldRevisions | undefined;
   private pending: AutosavePatch = {};
   private hasPending = false;
+  private elsewhere = new Set<PageField>();
+  private sentBodies: Block[][] = [];
+  private storedBodies: Block[][] = [];
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private maxTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -263,6 +266,73 @@ export class AutosaveController {
     if (!this.maxTimer) this.maxTimer = setTimeout(() => void this.send(false), MAX_WAIT_MS);
   }
 
+  /**
+   * Hands the saving of `field` to something else (the shared document saves the body), or takes
+   * it back. While handed over it is never sent from here, also not when a save that was already
+   * on its way fails or is refused.
+   */
+  handOver(field: PageField, elsewhere: boolean) {
+    if (!elsewhere) {
+      this.elsewhere.delete(field);
+      return;
+    }
+    this.elsewhere.add(field);
+    const nothingLeft = this.hasPending && this.settlePending();
+    const open = this.snapshot.conflict;
+    if (open) {
+      const fields = open.fields.filter((name) => !this.elsewhere.has(name));
+      if (fields.length > 0) {
+        this.set({ conflict: this.conflictOf(open.page, open.currentRevision, fields) });
+      } else {
+        // It was only about what is saved elsewhere now; the rest goes on from the stored page
+        this.set({ conflict: null });
+        this.handlers.adopt?.(
+          open.page,
+          changedSince(this.knownFor(open.page), open.page).filter(
+            (name) => !(name in this.pending)
+          )
+        );
+        this.base = open.currentRevision;
+        this.known = open.page.fieldRevisions;
+        this.set({ status: 'saved' });
+        if (this.hasPending) this.queue({});
+      }
+      return;
+    }
+    if (!nothingLeft) return;
+    this.clearTimers();
+    if (!this.inFlight) this.set({ status: this.snapshot.savedAt ? 'saved' : 'idle' });
+  }
+
+  /** Takes the fields saved elsewhere out of what is pending; true when nothing is left. */
+  private settlePending(): boolean {
+    this.pending = this.withoutElsewhere(this.pending);
+    this.hasPending = Object.keys(this.pending).length > 0;
+    return !this.hasPending;
+  }
+
+  /** What the editor knows of the page; a field saved elsewhere never counts as changed. */
+  private knownFor(page: PageWithRevision): FieldRevisions | undefined {
+    if (!this.known || this.elsewhere.size === 0) return this.known;
+    const known = { ...this.known };
+    for (const field of this.elsewhere) {
+      const now = page.fieldRevisions?.[field];
+      if (now !== undefined) known[field] = now;
+    }
+    return known;
+  }
+
+  /** The bodies this editor sent last (the page may read as any of them), and those stored. */
+  sentBlocks(): { own: Block[][]; stored: Block[][] } {
+    return { own: this.sentBodies, stored: this.storedBodies };
+  }
+
+  private withoutElsewhere(patch: AutosavePatch): AutosavePatch {
+    const own = { ...patch };
+    for (const field of this.elsewhere) delete own[field];
+    return own;
+  }
+
   flush() {
     return this.send(false);
   }
@@ -314,6 +384,7 @@ export class AutosaveController {
   }
 
   private request(body: AutosavePatch, keepalive: boolean) {
+    if (body.blocks) this.sentBodies = [...this.sentBodies, body.blocks].slice(-3);
     const base = this.guarded ? this.base : undefined;
     return this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
       method: 'PUT',
@@ -336,6 +407,7 @@ export class AutosaveController {
       }
       if (!res.ok) throw new Error(`autosave ${res.status}`);
       const result = await res.json();
+      if (body.blocks) this.storedBodies = [...this.storedBodies, body.blocks].slice(-3);
       if (typeof result.revision === 'string') this.base = result.revision;
       if (result.fieldRevisions) this.known = result.fieldRevisions;
       this.failures = 0;
@@ -345,7 +417,10 @@ export class AutosaveController {
     } catch {
       // Put the failed edits back under any newer ones so a retry sends both.
       this.pending = { ...body, ...this.pending };
-      this.hasPending = true;
+      if (this.settlePending()) {
+        this.set({ status: this.snapshot.savedAt ? 'saved' : 'idle' });
+        return;
+      }
       this.set({ status: 'error' });
       // Retry on its own, so the last edits are saved even if the user stops typing.
       if (this.mounted) {
@@ -359,7 +434,7 @@ export class AutosaveController {
 
   /** The fields being written that also changed in `page`; if none, whatever changed. */
   private collidingFields(page: PageWithRevision): PageField[] {
-    const changed = changedSince(this.known, page);
+    const changed = changedSince(this.knownFor(page), page);
     const written = [
       ...new Set([...(Object.keys(this.pending) as PageField[]), ...this.writingNow()]),
     ];
@@ -381,15 +456,15 @@ export class AutosaveController {
   }
 
   private writingNow(): PageField[] {
-    return this.handlers.writing?.() ?? [];
+    return (this.handlers.writing?.() ?? []).filter((field) => !this.elsewhere.has(field));
   }
 
   private refused(body: AutosavePatch, page: PageWithRevision, currentRevision: string) {
-    const merged: AutosavePatch = { ...body, ...this.pending };
+    const merged = this.withoutElsewhere({ ...body, ...this.pending });
     this.failures = 0;
     this.clearTimers();
     const decision = decideRefusal({
-      known: this.known,
+      known: this.knownFor(page),
       page,
       patch: merged,
       writing: this.writingNow(),
@@ -435,7 +510,7 @@ export class AutosaveController {
     const written = new Set(Object.keys(this.pending) as PageField[]);
     this.handlers.adopt?.(
       open.page,
-      changedSince(this.known, open.page).filter((field) => !written.has(field))
+      changedSince(this.knownFor(open.page), open.page).filter((field) => !written.has(field))
     );
     this.base = open.currentRevision;
     this.known = open.page.fieldRevisions;
