@@ -2235,8 +2235,8 @@ export async function registerRoutes(
         const comments = withThreadFields(
           rows,
           rows.some((row) => row.parentId == null && row.blockId != null)
-            ? blocksOfPage(await storage.getWikiPage(pageId))
-            : []
+            ? await storage.getWikiPage(pageId)
+            : undefined
         );
 
         // A comment that holds mention tokens carries the current names of the people they name,

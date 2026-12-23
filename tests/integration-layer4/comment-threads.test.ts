@@ -12,7 +12,9 @@
  * - a resolver whose account is deleted leaves the thread resolved with the resolver set to null,
  *   and a deactivated resolver is not named;
  * - a thread whose block is no longer among the page's blocks says so (`blockExists: false`), and
- *   its replies carry the thread's anchor and state.
+ *   its replies carry the thread's anchor and state;
+ * - when a page without stored blocks first gets them, its threads on seeded blocks keep the block
+ *   they were made on, whatever is typed into it later, and never move to another one.
  *
  * The tables live in their own schema so this file can run next to the other Layer 4 files.
  */
@@ -21,6 +23,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Pool } from 'pg';
 import { addOrganizations } from './organizations-fixture';
 import { withThreadFields } from '../../server/services/comment-threads';
+import { pageRevision } from '../../server/services/page-revision';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
@@ -136,6 +139,14 @@ beforeAll(async () => {
   legacyCommentIds = [Number(top.rows[0].id), Number(reply.rows[0].id)];
   // The upgrade: addOrganizations applies the migrations, 0032 among them.
   await addOrganizations(scoped);
+  await scoped.query(read('0021_add_page_links.sql'));
+  await scoped.query(`
+    CREATE TABLE IF NOT EXISTS page_versions (
+      id SERIAL PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, content TEXT NOT NULL, blocks JSONB DEFAULT '[]', author TEXT NOT NULL,
+      version_number INTEGER NOT NULL, change_description TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )`);
 
   process.env.DATABASE_URL = scopedUrl;
   const storageModule = await import('../../server/storage.js');
@@ -167,7 +178,10 @@ describe('the upgrade', () => {
   it('leaves every comment that existed page-level and open', async () => {
     const rows = await storage.getCommentsByPageId(legacyPageId);
     expect(rows.map((row: any) => row.id)).toEqual(legacyCommentIds);
-    const listed = withThreadFields(rows, [{ id: 'b1', type: 'paragraph', content: 'x' }]);
+    const listed = withThreadFields(rows, {
+      id: legacyPageId,
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'x' }],
+    });
     for (const comment of listed) {
       expect(comment).toMatchObject({
         blockId: null,
@@ -271,7 +285,7 @@ describe('resolving and reopening', () => {
     );
     expect(rows[0].resolved_at).toBeInstanceOf(Date);
     expect(rows[0].resolved_by_user_id).toBeNull();
-    const [thread] = withThreadFields(await storage.getCommentsByPageId(pageId), []);
+    const [thread] = withThreadFields(await storage.getCommentsByPageId(pageId), undefined);
     expect(thread.resolvedBy).toBe('Unknown User');
     expect(thread).not.toHaveProperty('resolvedByUserId');
   });
@@ -283,7 +297,7 @@ describe('resolving and reopening', () => {
     const id = await newThread(pageId, author);
     await storage.setCommentResolved(id, resolver);
     await scoped.query(`UPDATE users SET is_active = FALSE WHERE id = $1`, [resolver]);
-    const [thread] = withThreadFields(await storage.getCommentsByPageId(pageId), []);
+    const [thread] = withThreadFields(await storage.getCommentsByPageId(pageId), undefined);
     expect(thread.resolvedBy).toBe('Unknown User');
     expect(await storage.getAccountDisplayName(resolver)).toBeNull();
   });
@@ -309,7 +323,7 @@ describe('the anchored block', () => {
       pageId,
     ]);
     const page = await storage.getWikiPage(pageId);
-    const listed = withThreadFields(await storage.getCommentsByPageId(pageId), page.blocks);
+    const listed = withThreadFields(await storage.getCommentsByPageId(pageId), page);
     const byId = new Map(listed.map((comment: any) => [comment.id, comment]));
     expect(byId.get(kept)).toMatchObject({ blockId: 'keep', blockExists: true });
     expect(byId.get(dropped)).toMatchObject({
@@ -320,4 +334,94 @@ describe('the anchored block', () => {
     const reply = listed.find((comment: any) => comment.parentId === dropped);
     expect(reply).toMatchObject({ blockId: 'drop', blockExists: false });
   });
+});
+
+describe('threads on the blocks of a page that has no stored blocks yet', () => {
+  const paragraph = (id: string, content: string) => ({ id, type: 'paragraph', content });
+
+  async function seededPage() {
+    const author = await newUser('seeded');
+    const pageId = await newPage();
+    await scoped.query(`UPDATE wiki_pages SET content = $1 WHERE id = $2`, [
+      'Alpha\n\nBeta',
+      pageId,
+    ]);
+    const seed = (index: number) => `block_seed_${pageId}_${index}`;
+    const thread = async (index: number, excerpt: string) => {
+      const id = await newThread(pageId, author, seed(index));
+      await scoped.query(`UPDATE comments SET block_excerpt = $1 WHERE id = $2`, [excerpt, id]);
+      return id;
+    };
+    const exists = async () => {
+      const page = await storage.getWikiPage(pageId);
+      const listed = withThreadFields(await storage.getCommentsByPageId(pageId), page);
+      return new Map(listed.map((comment: any) => [comment.id, comment.blockExists]));
+    };
+    return { pageId, seed, thread, exists };
+  }
+
+  it.each(['a plain save', 'a save based on a revision'])(
+    'keep their block when %s stores it with other text',
+    async (kind) => {
+      const { pageId, seed, thread, exists } = await seededPage();
+      const beta = await thread(1, 'Beta');
+      const options =
+        kind === 'a plain save'
+          ? undefined
+          : { ifRevision: pageRevision(await storage.getWikiPage(pageId)) };
+      await storage.updateWikiPage(
+        pageId,
+        {
+          blocks: [paragraph(seed(0), 'Alpha'), paragraph(seed(1), 'Beta, edited')],
+          content: 'Alpha\n\nBeta, edited',
+        },
+        options
+      );
+      expect((await exists()).get(beta)).toBe(true);
+      // Later saves change nothing about it, and removing the block does
+      await storage.updateWikiPage(pageId, { blocks: [paragraph(seed(1), 'Quite different')] });
+      expect((await exists()).get(beta)).toBe(true);
+      await storage.updateWikiPage(pageId, { blocks: [paragraph(seed(0), 'Alpha')] });
+      expect((await exists()).get(beta)).toBe(false);
+    }
+  );
+
+  it.each(['a save', 'a save based on a revision', 'a version restore'])(
+    'are not moved to another block when the content had shifted before %s stored the blocks',
+    async (kind) => {
+      const { pageId, seed, thread, exists } = await seededPage();
+      const beta = await thread(1, 'Beta');
+      await storage.updateWikiPage(pageId, { content: 'New\n\nAlpha\n\nBeta' });
+      expect((await exists()).get(beta)).toBe(false);
+      const alpha = await thread(1, 'Alpha');
+      const blocks = ['New', 'Alpha', 'Beta'].map((text, index) => paragraph(seed(index), text));
+      const content = 'New\n\nAlpha\n\nBeta';
+      if (kind === 'a version restore') {
+        const { rows } = await scoped.query(
+          `INSERT INTO page_versions (page_id, title, content, blocks, author, version_number)
+           VALUES ($1, 't', $2, $3, 'a', 1) RETURNING id`,
+          [pageId, content, JSON.stringify(blocks)]
+        );
+        await storage.restorePageVersion(pageId, Number(rows[0].id));
+      } else {
+        await storage.updateWikiPage(
+          pageId,
+          { blocks, content },
+          kind === 'a save'
+            ? undefined
+            : { ifRevision: pageRevision(await storage.getWikiPage(pageId)) }
+        );
+      }
+      expect(await exists()).toEqual(
+        new Map([
+          [beta, false],
+          [alpha, true],
+        ])
+      );
+      const { rows } = await scoped.query(`SELECT block_excerpt FROM comments WHERE id = $1`, [
+        beta,
+      ]);
+      expect(rows[0].block_excerpt).toBe('Beta');
+    }
+  );
 });

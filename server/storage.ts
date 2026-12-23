@@ -132,6 +132,7 @@ import {
   type InvitationStatus,
 } from './organization-invitations.js';
 import { PageRevisionConflictError, pageRevision } from './services/page-revision.js';
+import { hasStoredBlocks, threadsOffTheirBlock } from './services/comment-threads.js';
 import logger from './services/logger.js';
 import { MENTION_SEARCH_LIMIT, MENTION_SEARCH_MIN_LENGTH } from '../shared/comment-mentions.js';
 import {
@@ -809,6 +810,7 @@ export class DBStorage {
         // A trashed page is not found, as for a read: no answer, no write, nothing recorded.
         if (!locked || locked.deletedAt) return undefined;
         if (pageRevision(locked) !== ifRevision) throw new PageRevisionConflictError(locked);
+        if (hasStoredBlocks(page)) await this.settleSeededAnchors(tx, locked);
         const result = await tx.update(wikiPages).set(page).where(eq(wikiPages.id, id)).returning();
         if (result[0] && page.content !== undefined) {
           await this.writePageLinks(tx, id, result[0].content);
@@ -817,7 +819,8 @@ export class DBStorage {
       });
     }
     const live = and(eq(wikiPages.id, id), isNull(wikiPages.deletedAt));
-    if (page.content === undefined) {
+    const storesBlocks = hasStoredBlocks(page);
+    if (page.content === undefined && !storesBlocks) {
       const result = await this.db.update(wikiPages).set(page).where(live).returning();
       return result[0];
     }
@@ -825,10 +828,44 @@ export class DBStorage {
     // its link index change in one transaction: the row lock taken by the UPDATE orders
     // concurrent saves of the same page, so the index always matches the content that won.
     return this.db.transaction(async (tx: any) => {
+      if (storesBlocks) {
+        const [unstored] = await tx
+          .select()
+          .from(wikiPages)
+          .where(and(live, sql`COALESCE(${wikiPages.blocks}, '[]'::jsonb) = '[]'::jsonb`))
+          .for('update');
+        if (unstored) await this.settleSeededAnchors(tx, unstored);
+      }
       const result = await tx.update(wikiPages).set(page).where(live).returning();
-      if (result[0]) await this.writePageLinks(tx, id, result[0].content);
+      if (result[0] && page.content !== undefined) {
+        await this.writePageLinks(tx, id, result[0].content);
+      }
       return result[0];
     });
+  }
+
+  /**
+   * Called on the locked row of a page that is about to get stored blocks. When these are its
+   * first, its comment threads stop being anchored by position (services/comment-threads.ts): a
+   * thread whose block has already moved away gets an id no block has, so that it is not attached
+   * to the block stored at that position.
+   */
+  private async settleSeededAnchors(tx: any, before: WikiPage): Promise<void> {
+    if (hasStoredBlocks(before)) return;
+    const threads = await tx
+      .select({
+        id: comments.id,
+        blockId: comments.blockId,
+        blockExcerpt: comments.blockExcerpt,
+      })
+      .from(comments)
+      .where(and(eq(comments.pageId, before.id), isNotNull(comments.blockId)));
+    for (const { id } of threadsOffTheirBlock<any>(threads, before)) {
+      await tx
+        .update(comments)
+        .set({ blockId: `block_gone_${id}` })
+        .where(eq(comments.id, id));
+    }
   }
 
   /**
@@ -873,6 +910,7 @@ export class DBStorage {
       // when that changed them (versions from before nesting was normalised).
       const blocks = normalizeBlockTree(version.blocks as any);
       const content = blocks === version.blocks ? version.content : blocksToMarkdown(blocks);
+      if (hasStoredBlocks({ blocks })) await this.settleSeededAnchors(tx, locked);
       const [restored] = await tx
         .update(wikiPages)
         .set({ title: version.title, content, blocks })
