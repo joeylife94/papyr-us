@@ -51,6 +51,10 @@
 | POST   | `/api/pages/:id/versions/:versionId/restore`  | Editor      | 버전 복원                              |
 | GET    | `/api/pages/:id/export?format=md\|html\|json` | Viewer      | 페이지 내보내기                        |
 
+### 실시간 편집 중인 페이지의 본문 쓰기
+
+- `FEATURE_COLLABORATION`이 켜져 있으면, 그 페이지의 실시간 문서가 본문을 쥐고 있는 동안(누군가 접속해 있거나, 아직 저장하지 않은 변경이 있거나, 저장이 진행 중일 때) `PUT /api/pages/:id`와 `PUT /api/pages/:id/autosave`가 `blocks`나 `content`를 담고 있으면 아무것도 쓰지 않고 409 `page_revision_conflict`(`realtimeOpen: true`)로 답합니다. 보낸 본문은 "저장 안 됨: 실시간 편집 중인 페이지" 버전으로 남습니다. 같은 요청의 다른 필드도 함께 거절되므로, 제목·태그만 바꿀 때는 본문 없이 보내세요. 기능이 꺼져 있으면 이 규칙은 없습니다.
+
 ### 덮어쓰기 방지 (기준 리비전)
 
 - 페이지를 돌려주는 `GET /api/pages/:id`, `POST /api/pages`, `PUT /api/pages/:id`, `PUT /api/pages/:id/autosave`의 응답에는 `revision`(제목·본문·태그·폴더·아이콘·메타데이터 상태를 나타내는 불투명한 값)과 `fieldRevisions`(필드별 값: `title`, `blocks`, `tags`, `folder`, `icon`, `cover`)가 들어 있습니다.
