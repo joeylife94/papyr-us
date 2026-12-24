@@ -7,6 +7,7 @@
  * only what storage holds. Every test uses its own page.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { withPageBodyGate } from '../services/page-body-gate.js';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { Server as SocketIOServer } from 'socket.io';
@@ -483,21 +484,30 @@ describe('a stored state that has grown', () => {
 });
 
 describe('a reload while a save is being written', () => {
-  it('keeps the stored state the reload wrote', async () => {
+  it('waits for the save, and its page and stored state are what stays', async () => {
     addPage(54, [block('b1', 'start')]);
     const client = await join(54);
     await type(54, client, 'being saved');
+    const before = serverDoc(54).epoch;
 
     const write = gate();
     writeGate = write.held;
     const saving = manager.saveDoc(documentOf(54), 'manual');
-    pages.get(54)!.blocks = [block('b1', 'restored')];
-    await manager.reloadFromDatabase(54);
-    const reloaded = serverDoc(54).epoch;
+    // As a restore does it: the page is replaced and reloaded behind the page's body gate
+    const restoring = withPageBodyGate(54, async () => {
+      pages.get(54)!.blocks = [block('b1', 'restored')];
+      await manager.reloadFromDatabase(54, { gateHeld: true });
+    });
+    const asked = manager.reloadFromDatabase(54);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(serverDoc(54).epoch).toBe(before);
     write.release();
     expect(await saving).toBe('saved');
+    await restoring;
+    await asked;
 
-    expect(states.get(54)!.epoch).toBe(reloaded);
+    expect(states.get(54)!.epoch).toBe(serverDoc(54).epoch);
+    expect(serverDoc(54).epoch).not.toBe(before);
     expect(storedContents(54)).toEqual(['restored']);
   });
 });

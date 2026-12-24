@@ -237,6 +237,7 @@ test('a body written past the shared document is refused while it is open, and k
   await other.routeWebSocket(/\/socket\.io\//, (ws) => void ws.close());
   await other.route(/\/socket\.io\//, (route) => route.abort());
   const a = await other.newPage();
+  await a.clock.install();
   await loginPageWithCookies(a, user.email, user.password);
   await a.goto(`/page/${slug}`);
   const block = (page: typeof a) => page.locator('[data-page-body] textarea').first();
@@ -253,7 +254,7 @@ test('a body written past the shared document is refused while it is open, and k
 
   const notice = a.getByTestId('page-save-conflict');
   await expect(notice).toContainText(
-    '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다.'
+    '이 페이지의 실시간 문서가 아직 열려 있어 내 편집은 버전 기록에 보관했습니다.'
   );
   await expect(a.locator('header').getByRole('status')).toHaveText(
     '저장되지 않음 · 실시간 편집 중'
@@ -263,7 +264,9 @@ test('a body written past the shared document is refused while it is open, and k
 
   // More typing waits with the conflict instead of being sent again
   await block(a).fill('typed without the shared document, and more');
-  await a.waitForTimeout(6000);
+  // Past every autosave timer, then one round trip so that a request made by one has been seen
+  await a.clock.fastForward(60_000);
+  await a.evaluate(() => fetch('/api/features').then(() => null));
   expect(autosaves).toBe(1);
 
   await notice.getByRole('link', { name: '문서 기록 보기' }).click();

@@ -230,7 +230,7 @@ export function SaveConflictNotice({
             </h2>
             <p className="text-[13px] leading-relaxed text-foreground-secondary">
               {realtimeOpen
-                ? '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다.'
+                ? '이 페이지의 실시간 문서가 아직 열려 있어 내 편집은 버전 기록에 보관했습니다.'
                 : fields.length > 0
                   ? '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌었고 내가 고친 부분과 겹쳐 저장하지 않았습니다. 자동 저장은 멈췄고, 아래에서 어느 쪽을 쓸지 고를 수 있습니다.'
                   : '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌어 저장하지 않았습니다. 자동 저장은 멈췄고, 어느 쪽을 쓸지 고를 수 있습니다. 내가 고친 부분이 바뀐 부분과 겹치는지는 알 수 없습니다.'}
@@ -299,7 +299,7 @@ export function SaveConflictNotice({
               </Button>
               <p className="text-xs text-muted-foreground">
                 {realtimeOpen
-                  ? '실시간 편집이 끝난 뒤에 저장됩니다. 아직 편집 중이면 다시 버전 기록에 보관합니다.'
+                  ? '실시간 편집이 끝났으면 바로 저장하고, 아직 편집 중이면 다시 버전 기록에 보관합니다.'
                   : '겹친 부분을 내 내용으로 저장해 저장된 버전을 덮어씁니다. 덮어쓴 제목과 본문은 버전 기록에 남습니다.'}
               </p>
             </div>

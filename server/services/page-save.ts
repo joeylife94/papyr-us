@@ -44,11 +44,12 @@ import { jsonEqual } from '../../shared/json-equal.js';
 import {
   pageVersions,
   withPageCover,
+  type Block,
   type PageCover,
   type UpdateWikiPage,
   type WikiPage,
 } from '../../shared/schema.js';
-import { blocksToMarkdown } from '../../shared/block-markdown.js';
+import { blocksForPage, blocksToMarkdown } from '../../shared/block-markdown.js';
 import { normalizeBlockTree } from '../../shared/block-tree.js';
 import logger from './logger.js';
 import { PageRevisionConflictError, pageRevision } from './page-revision.js';
@@ -262,14 +263,16 @@ export async function savePage(
   const changed = before ? changedFields(before, data) : [];
   const changesVersionedFields = changed.some((field) => VERSIONED_FIELDS.includes(field));
 
-  // A 200 to a save that named a base means the base was current: a stale base is refused even
-  // when the save would change nothing, so the editor never takes the current revision without
-  // being shown the page it belongs to. A refused save that carries a change keeps it (and the
-  // page as it is) in the history; one that carries none has no text to keep.
+  // While the realtime document holds the body, a write of it is refused whatever its base
   if (before && options.bodyInDocument && touchesBody(data)) {
     if (changed.length > 0) await keepRefusedWrite(store, before, data, REFUSED_WHILE_OPEN);
     throw new PageRevisionConflictError(before, true);
   }
+
+  // A 200 to a save that named a base means the base was current: a stale base is refused even
+  // when the save would change nothing, so the editor never takes the current revision without
+  // being shown the page it belongs to. A refused save that carries a change keeps it (and the
+  // page as it is) in the history; one that carries none has no text to keep.
   if (before && baseRevision !== undefined && baseRevision !== pageRevision(before)) {
     if (changed.length > 0) await keepRefusedWrite(store, before, data);
     throw new PageRevisionConflictError(before);
@@ -358,13 +361,29 @@ async function keepRefusedWrite(
     unlessKept: true,
   });
   if (!changedFields(current, data).some((field) => VERSIONED_FIELDS.includes(field))) return;
+  // Content sent without blocks is kept with the blocks it reads as, so that restoring the
+  // version brings it into the editor
+  const sentContentOnly =
+    data.blocks === undefined && data.content !== undefined && data.content !== current.content;
   const refused = {
     ...current,
     title: data.title ?? current.title,
     content: data.content ?? current.content,
-    blocks: data.blocks ?? current.blocks,
+    blocks: sentContentOnly
+      ? blocksForPage({ id: current.id, content: data.content })
+      : (data.blocks ?? current.blocks),
   } as WikiPage;
   await snapshotSafely(store, refused, description, { unlessKept: true });
+}
+
+/**
+ * Keep the body a realtime document held and had not stored, before a REST write that was already
+ * under way replaces it in the document.
+ */
+export async function keepUnsavedBody(store: PageSaveStore, page: WikiPage, blocks: Block[]) {
+  const held = normalizeBlockTree(withoutSyncedCopies(blocks));
+  const unsaved = { ...page, blocks: held, content: derivePageContent(held) } as WikiPage;
+  await snapshotSafely(store, unsaved, REFUSED_WHILE_OPEN, { unlessKept: true });
 }
 
 /** Close the page's autosave session (the editor left the page). */

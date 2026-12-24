@@ -93,6 +93,7 @@ let nextWrites: Array<() => Promise<void>>;
 let held: Array<() => void> = [];
 const hold = () => new Promise<void>((resolve) => held.push(resolve));
 const release = () => held.splice(0).forEach((resolve) => resolve());
+const releaseFirst = () => held.shift()!();
 let app: express.Express;
 let server: http.Server;
 let url: string;
@@ -259,10 +260,12 @@ describe('a body write while the realtime document holds the body', () => {
     nextWrites = [hold];
     await leave();
     await until(() => storage.updateWikiPage.mock.calls.length === 1);
-    const res = await autosave({ blocks: blocks('by rest') });
-    expect(res.status).toBe(409);
+    const arrived = vi.spyOn(mod.yjsManager!, 'holdsBody');
+    const writing = autosave({ blocks: blocks('by rest') }).then((res) => res);
+    await until(() => arrived.mock.calls.length > 0);
     release();
-    await until(() => !doc()!.saving);
+    expect((await writing).status).toBe(409);
+    arrived.mockRestore();
     expect(texts()).toEqual(['typed']);
     expect(kept()).toEqual(['by rest']);
   });
@@ -281,6 +284,30 @@ describe('a body write while the realtime document holds the body', () => {
       expect(kept()).toEqual(['content by rest']);
     });
   }
+
+  it('is refused while a save that the page already holds is still finishing', async () => {
+    const a = await editor();
+    await type(a.session, 'typed');
+    storage.savePageYjsState.mockImplementationOnce(hold);
+    await leave();
+    await until(() => held.length === 1);
+    expect(doc()!.dirty).toBe(false);
+    const arrived = vi.spyOn(mod.yjsManager!, 'holdsBody');
+    const writing = autosave({ blocks: blocks('by rest') }).then((res) => res);
+    await until(() => arrived.mock.calls.length > 0);
+    release();
+    expect((await writing).status).toBe(409);
+    arrived.mockRestore();
+    expect(texts()).toEqual(['typed']);
+    expect(kept()).toEqual(['by rest']);
+  });
+
+  it('keeps sent content with the blocks it reads as', async () => {
+    await editor();
+    expect((await put({ content: 'content by rest' })).status).toBe(409);
+    const version = versions.find((v) => v.changeDescription === LABEL);
+    expect(version.blocks.map((b: any) => b.content)).toEqual(['content by rest']);
+  });
 
   it('a write without a body is saved while someone is connected', async () => {
     await editor();
@@ -343,5 +370,47 @@ describe('a loaded document and a body written through REST', () => {
     release();
     expect((await writing).status).toBe(200);
     await until(() => readBlocks(a.session.doc!)[0]?.content === 'by rest');
+  });
+});
+
+describe('a REST write or restore and a realtime save at the same time', () => {
+  it('a write under way and an edit made meanwhile are both left in the history or the page', async () => {
+    nextWrites = [hold, hold];
+    const writing = autosave({ blocks: blocks('by rest') }).then((res) => res);
+    await until(() => held.length === 1);
+    const a = await editor();
+    await type(a.session, 'typed');
+    const saving = mod.saveCollaborativeDocs(PAGE);
+    releaseFirst();
+    expect((await writing).status).toBe(200);
+    release();
+    await saving;
+    expect(texts()).toEqual(['by rest']);
+    expect(readBlocks(doc()!.ydoc)[0].content).toBe('by rest');
+    expect(versions.map((v) => v.content)).toContain('typed');
+  });
+
+  it('a save asked for while a version is being restored does not write over it', async () => {
+    const a = await editor();
+    storage.getPageVersion.mockResolvedValue({ id: 5, pageId: PAGE });
+    storage.restorePageVersion.mockImplementation(async () => {
+      await hold();
+      page = { ...page, content: 'restored', blocks: blocks('restored') };
+      return { page };
+    });
+    const restoring = request(app)
+      .post(`/api/pages/${PAGE}/versions/5/restore`)
+      .set(as(EDITOR))
+      .then((res) => res);
+    await until(() => held.length === 1);
+    await type(a.session, 'typed');
+    nextWrites = [hold];
+    const saving = mod.saveCollaborativeDocs(PAGE);
+    releaseFirst();
+    expect((await restoring).status).toBe(200);
+    release();
+    await saving;
+    expect(texts()).toEqual(['restored']);
+    expect(readBlocks(doc()!.ydoc)[0].content).toBe('restored');
   });
 });
