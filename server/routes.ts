@@ -94,6 +94,7 @@ import {
   setSessionClosedHandler,
   storagePageSaveStore,
 } from './services/page-save.js';
+import { jsonEqual } from '../shared/json-equal.js';
 import { bulkTagChange } from './services/bulk-tags.js';
 import {
   PageRevisionConflictError,
@@ -1043,6 +1044,20 @@ export async function registerRoutes(
     const parsed = baseRevisionSchema.safeParse(value);
     return parsed.success ? parsed.data : null;
   };
+  // Whether the page's realtime document holds the body, which then is what saves it
+  const bodyInDocument = async (pageId: number) => {
+    if (!featureFlags.FEATURE_COLLABORATION) return false;
+    const { hasOpenDocument } = await import('./services/yjs-collaboration.js');
+    return hasOpenDocument(pageId);
+  };
+  // A document still loaded after everyone left (or joined while the write was under way) takes
+  // up the blocks a REST write stored, so that its next save does not replace them
+  const refreshDocuments = async (saved: { before?: WikiPage; after: WikiPage }) => {
+    if (!featureFlags.FEATURE_COLLABORATION) return;
+    if (jsonEqual(saved.before?.blocks, saved.after.blocks)) return;
+    const { reloadCollaborativeDocs } = await import('./services/yjs-collaboration.js');
+    await reloadCollaborativeDocs(saved.after.id);
+  };
   // A page as GET /api/pages/:id answers it: the stored fields plus the revision to base saves on
   // and, per field, which stored value it is (see page-revision.ts).
   const withRevision = <T extends WikiPage>(page: T) => ({
@@ -1052,7 +1067,8 @@ export async function registerRoutes(
   });
   // The 409 for a save based on an older revision: the page exactly as GET answers it now (the
   // caller passed the editor check for this page, which includes reading it), and its revision.
-  const revisionConflictBody = (current: WikiPage) => ({
+  const revisionConflictBody = (current: WikiPage, realtimeOpen = false) => ({
+    ...(realtimeOpen ? { realtimeOpen } : {}),
     message: 'This page was changed by someone else',
     code: 'page_revision_conflict',
     currentRevision: pageRevision(current),
@@ -1234,8 +1250,12 @@ export async function registerRoutes(
 
         // One save pipeline (issue #103 E1): content is derived from blocks when only blocks are
         // sent, and the pre-save state is kept as one version, as before.
-        const saved = await savePage(pageSaveStore, id, updateData, 'manual', { baseRevision });
+        const saved = await savePage(pageSaveStore, id, updateData, 'manual', {
+          baseRevision,
+          bodyInDocument: await bodyInDocument(id),
+        });
         const page = saved?.after;
+        if (saved && updateData.blocks !== undefined) await refreshDocuments(saved);
 
         if (!page) {
           return res.status(404).json({ message: 'Page not found' });
@@ -1275,7 +1295,7 @@ export async function registerRoutes(
         res.json(withRevision(page));
       } catch (error) {
         if (error instanceof PageRevisionConflictError) {
-          return res.status(409).json(revisionConflictBody(error.current));
+          return res.status(409).json(revisionConflictBody(error.current, error.realtimeOpen));
         }
         res.status(400).json(failureBody('Invalid update data', error));
       }
@@ -1317,8 +1337,12 @@ export async function registerRoutes(
       }
       try {
         const { baseRevision, ...changes } = parsed.data;
-        const saved = await savePage(pageSaveStore, id, changes, 'autosave', { baseRevision });
+        const saved = await savePage(pageSaveStore, id, changes, 'autosave', {
+          baseRevision,
+          bodyInDocument: await bodyInDocument(id),
+        });
         if (!saved) return res.status(404).json({ message: 'Page not found' });
+        if (changes.blocks !== undefined) await refreshDocuments(saved);
         const { after } = saved;
         res.json({
           id: after.id,
@@ -1330,7 +1354,7 @@ export async function registerRoutes(
         });
       } catch (error) {
         if (error instanceof PageRevisionConflictError) {
-          return res.status(409).json(revisionConflictBody(error.current));
+          return res.status(409).json(revisionConflictBody(error.current, error.realtimeOpen));
         }
         logger.error('Autosave failed', { pageId: id, error: (error as Error)?.message });
         res.status(500).json({ message: 'Failed to save page' });

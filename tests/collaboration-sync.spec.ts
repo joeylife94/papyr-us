@@ -192,3 +192,103 @@ test('with the shared document open, the body has one way to the page', async ({
   await context.close();
   await api.dispose();
 });
+
+test('a body written past the shared document is refused while it is open, and kept', async ({
+  browser,
+  request,
+}) => {
+  const flags = await (await request.get('/api/features')).json();
+  if (process.env.CI) expect(flags.FEATURE_COLLABORATION).toBe(true);
+  else test.skip(!flags.FEATURE_COLLABORATION, 'FEATURE_COLLABORATION is disabled on this server');
+
+  const user = await registerTestUser(request, 'held-body');
+  const api = await createAuthenticatedApiContext(user.email, user.password);
+  const slug = `held-body-${Date.now()}`;
+  const created = await api.post('/api/pages', {
+    data: { title: 'Held body', slug, content: 'seed', folder: 'docs', author: 'u', tags: [] },
+  });
+  expect(created.status()).toBe(201);
+  const pageId = (await created.json()).id;
+  const stored = async () =>
+    (await (await api.get(`/api/pages/${pageId}`)).json()).content as string;
+  const keptVersions = async () => {
+    const versions = await (await api.get(`/api/pages/${pageId}/versions`)).json();
+    const contents: string[] = [];
+    for (const v of versions) {
+      if (v.changeDescription !== 'Not saved: page open in realtime editing') continue;
+      const one = await (await api.get(`/api/pages/${pageId}/versions/${v.id}`)).json();
+      contents.push(one.content);
+    }
+    return contents;
+  };
+
+  // B holds the shared document
+  const holder = await browser.newContext();
+  const b = await holder.newPage();
+  const synced = b.waitForEvent('console', (m) =>
+    m.text().startsWith('[Yjs] Document initialized')
+  );
+  await loginPageWithCookies(b, user.email, user.password);
+  await b.goto(`/page/${slug}`);
+  await synced;
+
+  // A cannot reach the realtime server, so its editor saves the body over REST
+  const other = await browser.newContext();
+  await other.routeWebSocket(/\/socket\.io\//, (ws) => void ws.close());
+  await other.route(/\/socket\.io\//, (route) => route.abort());
+  const a = await other.newPage();
+  await loginPageWithCookies(a, user.email, user.password);
+  await a.goto(`/page/${slug}`);
+  const block = (page: typeof a) => page.locator('[data-page-body] textarea').first();
+  await expect(block(a)).toHaveValue('seed');
+  let autosaves = 0;
+  a.on('request', (r) => {
+    if (r.url().endsWith('/autosave')) autosaves += 1;
+  });
+  const refused = a.waitForResponse(
+    (r) => r.url().endsWith(`/api/pages/${pageId}/autosave`) && r.status() === 409
+  );
+  await block(a).fill('typed without the shared document');
+  expect((await (await refused).json()).realtimeOpen).toBe(true);
+
+  const notice = a.getByTestId('page-save-conflict');
+  await expect(notice).toContainText(
+    '이 페이지를 실시간으로 편집 중인 사람이 있어 내 편집은 버전 기록에 보관했습니다.'
+  );
+  await expect(a.locator('header').getByRole('status')).toHaveText(
+    '저장되지 않음 · 실시간 편집 중'
+  );
+  expect(await stored()).toBe('seed');
+  expect(await keptVersions()).toEqual(['typed without the shared document']);
+
+  // More typing waits with the conflict instead of being sent again
+  await block(a).fill('typed without the shared document, and more');
+  await a.waitForTimeout(6000);
+  expect(autosaves).toBe(1);
+
+  await notice.getByRole('link', { name: '문서 기록 보기' }).click();
+  await expect(a.getByRole('dialog')).toContainText('저장 안 됨: 실시간 편집 중인 페이지');
+
+  // B's next realtime save is what the page holds, and A's text is still in the history
+  await block(b).fill('typed in the shared document');
+  await expect.poll(stored, { timeout: 15_000 }).toBe('typed in the shared document');
+  expect(await keptVersions()).toEqual(['typed without the shared document']);
+
+  // The same refusal for a direct API write with A's session
+  const direct = await api.put(`/api/pages/${pageId}/autosave`, {
+    data: {
+      blocks: [
+        { id: 'z', type: 'paragraph', content: 'by api', properties: {}, order: 0, children: [] },
+      ],
+    },
+  });
+  expect(direct.status()).toBe(409);
+  expect((await direct.json()).realtimeOpen).toBe(true);
+  expect(await stored()).toBe('typed in the shared document');
+  expect(await keptVersions()).toContain('by api');
+
+  await other.close();
+  await holder.close();
+  await api.delete(`/api/pages/${pageId}`).catch(() => {});
+  await api.dispose();
+});

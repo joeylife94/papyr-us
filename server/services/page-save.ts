@@ -33,6 +33,9 @@
  *   nothing behind but the versions kept for the refusal. A save that would change nothing is
  *   never refused.
  *
+ * - While the page's realtime document holds the body (`bodyInDocument`), a save that carries
+ *   blocks is refused whole in the same way, whatever its base, and the sent text is kept.
+ *
  * Session state lives in this process (the app runs as a single instance); after a restart the
  * next autosave simply starts a new session, which can only add a version, never lose one.
  */
@@ -85,9 +88,14 @@ export interface PageSaveStore {
   ): Promise<void>;
 }
 
+/** The label of a version kept because the page's realtime document held the body. */
+const REFUSED_WHILE_OPEN = 'Not saved: page open in realtime editing';
+
 export interface SaveOptions {
   /** The revision of the page the change was based on; a stale one refuses the save. */
   baseRevision?: string;
+  /** The page's realtime document holds the body: a save that carries blocks is refused. */
+  bodyInDocument?: boolean;
 }
 
 export interface SessionClosedEvent {
@@ -258,6 +266,10 @@ export async function savePage(
   // when the save would change nothing, so the editor never takes the current revision without
   // being shown the page it belongs to. A refused save that carries a change keeps it (and the
   // page as it is) in the history; one that carries none has no text to keep.
+  if (before && options.bodyInDocument && data.blocks !== undefined) {
+    if (changed.length > 0) await keepRefusedWrite(store, before, data, REFUSED_WHILE_OPEN);
+    throw new PageRevisionConflictError(before, true);
+  }
   if (before && baseRevision !== undefined && baseRevision !== pageRevision(before)) {
     if (changed.length > 0) await keepRefusedWrite(store, before, data);
     throw new PageRevisionConflictError(before);
@@ -336,7 +348,12 @@ export async function savePage(
  * it is now (unless a version already holds it) and, when the refused save changes the
  * title or body, the text it carried. The page itself is not written.
  */
-async function keepRefusedWrite(store: PageSaveStore, current: WikiPage, data: UpdateWikiPage) {
+async function keepRefusedWrite(
+  store: PageSaveStore,
+  current: WikiPage,
+  data: UpdateWikiPage,
+  description = 'Not saved: based on an older revision'
+) {
   await snapshotSafely(store, current, 'Latest when a save was refused', {
     unlessKept: true,
   });
@@ -347,9 +364,7 @@ async function keepRefusedWrite(store: PageSaveStore, current: WikiPage, data: U
     content: data.content ?? current.content,
     blocks: data.blocks ?? current.blocks,
   } as WikiPage;
-  await snapshotSafely(store, refused, 'Not saved: based on an older revision', {
-    unlessKept: true,
-  });
+  await snapshotSafely(store, refused, description, { unlessKept: true });
 }
 
 /** Close the page's autosave session (the editor left the page). */

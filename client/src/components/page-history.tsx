@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import { formatDistanceToNow, format } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { History, RotateCcw, Clock, User, Info } from 'lucide-react';
@@ -85,6 +86,19 @@ export function PageHistory({
     },
   });
 
+  // A notice elsewhere on the page opens the history with `?history=1`; the parameter is taken
+  // off again, so the same link works a second time.
+  const [open, setOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get('history') !== '1') return;
+    setOpen(true);
+    void refetchVersions();
+    const rest = new URLSearchParams(searchParams);
+    rest.delete('history');
+    setSearchParams(rest, { replace: true });
+  }, [searchParams, setSearchParams, refetchVersions]);
+
   // Keep a version selected: the newest one, until the user picks another (or it disappears).
   useEffect(() => {
     if (versions.length === 0) return setSelectedId(null);
@@ -144,7 +158,13 @@ export function PageHistory({
   return (
     <>
       {/* Autosave can add versions while the page is open, so reload the list on every open. */}
-      <Sheet onOpenChange={(open) => open && void refetchVersions()}>
+      <Sheet
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (next) void refetchVersions();
+        }}
+      >
         <SheetTrigger asChild>
           <Button variant="outline" size="sm" className="gap-2">
             <History className="h-4 w-4" />

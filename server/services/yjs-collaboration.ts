@@ -356,6 +356,12 @@ export class YjsCollaborationManager {
     return this.docs.get(documentId)?.clients.size || 0;
   }
 
+  holdsBody(pageId: number): boolean {
+    return Array.from(this.docs.values()).some(
+      (d) => d.pageId === pageId && (d.clients.size > 0 || d.dirty || d.saving !== undefined)
+    );
+  }
+
   getActiveDocuments(): string[] {
     return Array.from(this.docs.keys());
   }
@@ -995,6 +1001,14 @@ export class YjsCollaborationManager {
 let yjsManager: YjsCollaborationManager | null = null;
 
 /**
+ * Whether a loaded realtime document of this page holds its body: someone is in it, or it has
+ * edits the page does not (a save that is waiting, being written or to be tried again).
+ */
+export function hasOpenDocument(pageId: number): boolean {
+  return yjsManager?.holdsBody(pageId) ?? false;
+}
+
+/**
  * Before a version is restored: what people typed last is saved first, so that the restore keeps it
  * in the page's history. Does nothing when realtime is off.
  */
@@ -1007,13 +1021,16 @@ export async function closeCollaborativeDocs(): Promise<void> {
   await yjsManager?.close();
 }
 
-/** After a restore: push the restored blocks into any open collaborative document. */
+/**
+ * After a restore or a REST write of the body: push the stored blocks into any loaded
+ * collaborative document.
+ */
 export async function reloadCollaborativeDocs(pageId: number): Promise<void> {
   if (!yjsManager) return;
   try {
     await yjsManager.reloadFromDatabase(pageId);
   } catch (error) {
-    logger.error('Failed to reload collaborative documents after restore', {
+    logger.error('Failed to reload collaborative documents', {
       pageId,
       error: error instanceof Error ? error.message : 'Unknown error',
     });
