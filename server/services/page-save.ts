@@ -34,7 +34,7 @@
  *   never refused.
  *
  * - While the page's realtime document holds the body (`bodyInDocument`), a save that carries
- *   blocks is refused whole in the same way, whatever its base, and the sent text is kept.
+ *   blocks or content is refused whole in the same way, whatever its base, and the sent text is kept.
  *
  * Session state lives in this process (the app runs as a single instance); after a restart the
  * next autosave simply starts a new session, which can only add a version, never lose one.
@@ -94,7 +94,7 @@ const REFUSED_WHILE_OPEN = 'Not saved: page open in realtime editing';
 export interface SaveOptions {
   /** The revision of the page the change was based on; a stale one refuses the save. */
   baseRevision?: string;
-  /** The page's realtime document holds the body: a save that carries blocks is refused. */
+  /** The page's realtime document holds the body: a save that carries blocks or content is refused. */
   bodyInDocument?: boolean;
 }
 
@@ -266,7 +266,7 @@ export async function savePage(
   // when the save would change nothing, so the editor never takes the current revision without
   // being shown the page it belongs to. A refused save that carries a change keeps it (and the
   // page as it is) in the history; one that carries none has no text to keep.
-  if (before && options.bodyInDocument && data.blocks !== undefined) {
+  if (before && options.bodyInDocument && touchesBody(data)) {
     if (changed.length > 0) await keepRefusedWrite(store, before, data, REFUSED_WHILE_OPEN);
     throw new PageRevisionConflictError(before, true);
   }

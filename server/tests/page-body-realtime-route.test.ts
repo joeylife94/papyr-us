@@ -3,16 +3,18 @@
  * real realtime server over Socket.IO, real browser sessions and an in-memory page.
  *
  * - While someone is connected, or the document has edits the page does not have (a save waiting
- *   to be tried again, or being written), a write that carries blocks is refused whole with the
+ *   to be tried again, or being written), a write that carries blocks or content is refused whole with the
  *   stale-save 409 plus `realtimeOpen`, and the sent text is kept as a version.
- * - Without blocks, with no open document, or with the flag off, the write is what it was.
- * - A loaded document takes up the blocks a REST write stored.
+ * - Without a body, with no open document, or with the flag off, the write is what it was.
+ * - A loaded document takes up the body a REST write stored.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { io as connect, type Socket } from 'socket.io-client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerRoutes } from '../routes';
@@ -178,8 +180,12 @@ beforeEach(() => {
   storage.db = {
     select: (columns: object) => ({
       from: () => ({
-        where: async () =>
-          'maxVersion' in columns ? [{ maxVersion: versions.length }] : versions.slice(),
+        where: async (condition: SQL) => {
+          if ('maxVersion' in columns) return [{ maxVersion: versions.length }];
+          // The lookup for a version that already holds this title and body
+          const [, title, content] = new PgDialect().sqlToQuery(condition).params;
+          return versions.filter((v) => v.title === title && v.content === content);
+        },
       }),
     }),
     insert: () => ({ values: async (row: any) => void versions.push(row) }),
@@ -261,7 +267,22 @@ describe('a body write while the realtime document holds the body', () => {
     expect(kept()).toEqual(['by rest']);
   });
 
-  it('a write without blocks is saved while someone is connected', async () => {
+  for (const [route, send] of [
+    ['autosave', autosave],
+    ['PUT', put],
+  ] as const) {
+    it(`${route} with content and no blocks is refused the same way`, async () => {
+      await editor();
+      const res = await send({ title: 'Renamed', content: 'content by rest' });
+      expect(res.status).toBe(409);
+      expect(res.body.realtimeOpen).toBe(true);
+      expect(storage.updateWikiPage).not.toHaveBeenCalled();
+      expect(page).toMatchObject({ title: 'Plan', content: 'first' });
+      expect(kept()).toEqual(['content by rest']);
+    });
+  }
+
+  it('a write without a body is saved while someone is connected', async () => {
     await editor();
     expect((await autosave({ title: 'Renamed' })).status).toBe(200);
     expect((await put({ tags: ['a'] })).status).toBe(200);
@@ -302,6 +323,16 @@ describe('a loaded document and a body written through REST', () => {
     await type(b.session, 'by rest, then typed');
     await mod.saveCollaborativeDocs(PAGE);
     expect(texts()).toEqual(['by rest, then typed']);
+  });
+
+  it('a page stored as content only is taken up too', async () => {
+    page.blocks = [];
+    await editor();
+    await leave();
+    expect((await put({ content: 'content by rest' })).status).toBe(200);
+
+    const b = await editor();
+    expect(readBlocks(b.session.doc!).map((x) => x.content)).toEqual(['content by rest']);
   });
 
   it('a document joined while the write was under way takes up the written blocks', async () => {

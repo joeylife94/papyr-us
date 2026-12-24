@@ -1051,10 +1051,17 @@ export async function registerRoutes(
     return hasOpenDocument(pageId);
   };
   // A document still loaded after everyone left (or joined while the write was under way) takes
-  // up the blocks a REST write stored, so that its next save does not replace them
+  // up the body a REST write stored, so that its next save does not replace it
   const refreshDocuments = async (saved: { before?: WikiPage; after: WikiPage }) => {
     if (!featureFlags.FEATURE_COLLABORATION) return;
-    if (jsonEqual(saved.before?.blocks, saved.after.blocks)) return;
+    const { before, after } = saved;
+    // A page stored without blocks opens as the blocks its content describes
+    const fromContent = !(after.blocks as unknown[] | null)?.length;
+    if (
+      jsonEqual(before?.blocks, after.blocks) &&
+      !(fromContent && before?.content !== after.content)
+    )
+      return;
     const { reloadCollaborativeDocs } = await import('./services/yjs-collaboration.js');
     await reloadCollaborativeDocs(saved.after.id);
   };
@@ -1255,7 +1262,9 @@ export async function registerRoutes(
           bodyInDocument: await bodyInDocument(id),
         });
         const page = saved?.after;
-        if (saved && updateData.blocks !== undefined) await refreshDocuments(saved);
+        if (saved && (updateData.blocks !== undefined || updateData.content !== undefined)) {
+          await refreshDocuments(saved);
+        }
 
         if (!page) {
           return res.status(404).json({ message: 'Page not found' });
@@ -1342,7 +1351,9 @@ export async function registerRoutes(
           bodyInDocument: await bodyInDocument(id),
         });
         if (!saved) return res.status(404).json({ message: 'Page not found' });
-        if (changes.blocks !== undefined) await refreshDocuments(saved);
+        if (changes.blocks !== undefined || changes.content !== undefined) {
+          await refreshDocuments(saved);
+        }
         const { after } = saved;
         res.json({
           id: after.id,
