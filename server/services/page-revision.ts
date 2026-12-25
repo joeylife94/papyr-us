@@ -82,7 +82,11 @@ export function pageFieldRevisions(
 
 /** A write was based on an older revision than the stored page: nothing was written. */
 export class PageRevisionConflictError extends Error {
-  constructor(public readonly current: WikiPage) {
+  constructor(
+    public readonly current: WikiPage,
+    /** Refused because the page's realtime document holds the body, whatever the base. */
+    public readonly realtimeOpen = false
+  ) {
     super('The page was changed after the revision this save was based on');
     this.name = 'PageRevisionConflictError';
   }

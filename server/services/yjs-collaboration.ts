@@ -2,7 +2,13 @@ import * as Y from 'yjs';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { DBStorage } from '../storage.js';
 import logger from './logger.js';
-import { savePage, storagePageSaveStore, withoutSyncedCopies } from './page-save.js';
+import {
+  keepUnsavedBody,
+  savePage,
+  storagePageSaveStore,
+  withoutSyncedCopies,
+} from './page-save.js';
+import { withPageBodyGate } from './page-body-gate.js';
 import { blocksForPage } from '../../shared/block-markdown.js';
 import { normalizeBlockTree } from '../../shared/block-tree.js';
 import { jsonEqual } from '../../shared/json-equal.js';
@@ -221,6 +227,8 @@ type DocMetrics = {
   lastSaveDurationMs?: number;
 };
 
+type ReloadOptions = { gateHeld?: boolean; keepUnsaved?: boolean };
+
 type DocState = {
   documentId: string;
   pageId: number;
@@ -354,6 +362,12 @@ export class YjsCollaborationManager {
 
   getUserCount(documentId: string): number {
     return this.docs.get(documentId)?.clients.size || 0;
+  }
+
+  holdsBody(pageId: number): boolean {
+    return Array.from(this.docs.values()).some(
+      (d) => d.pageId === pageId && (d.clients.size > 0 || d.dirty || d.saving !== undefined)
+    );
   }
 
   getActiveDocuments(): string[] {
@@ -766,9 +780,16 @@ export class YjsCollaborationManager {
   /**
    * Replace the blocks of every loaded document for `pageId` with what the database now holds
    * (after a restore), so connected editors see the restored page and a later save cannot write
-   * the pre-restore blocks back.
+   * the pre-restore blocks back. Waits for a save that is being written, unless the caller holds
+   * the page's body gate already. With `keepUnsaved`, what a document had not stored is kept as a
+   * version.
    */
-  async reloadFromDatabase(pageId: number): Promise<number> {
+  reloadFromDatabase(pageId: number, options: ReloadOptions = {}): Promise<number> {
+    if (options.gateHeld) return this.reload(pageId, options.keepUnsaved);
+    return withPageBodyGate(pageId, () => this.reload(pageId, options.keepUnsaved));
+  }
+
+  private async reload(pageId: number, keepUnsaved?: boolean): Promise<number> {
     // A document being created may have read the page as it was: wait for it, then reload it too
     await this.pending.get(`page-${pageId}`)?.catch(() => undefined);
     const docs = Array.from(this.docs.values()).filter((d) => d.pageId === pageId);
@@ -784,6 +805,8 @@ export class YjsCollaborationManager {
     for (const doc of docs) {
       // A browser whose edits are not stored keeps them for its person before they are replaced
       this.namespace.to(doc.documentId).emit('yjs:replacing');
+      // Read with nothing awaited before the replacement, so no edit falls between the two
+      const unsaved = keepUnsaved && doc.dirty ? readBlocks(doc.ydoc) : null;
       seedBlocks(doc.ydoc, blocks, RELOAD_ORIGIN);
       doc.dirty = false;
       doc.storedEdits = doc.edits;
@@ -793,6 +816,7 @@ export class YjsCollaborationManager {
       this.namespace.to(doc.documentId).emit('yjs:epoch', { epoch: doc.epoch });
       this.announceStored(doc);
       doc.pageNotEditable = false;
+      if (unsaved) await keepUnsavedBody(storagePageSaveStore(this.storage), page, unsaved);
       // Stored at once, so that a restart right after keeps the new identity
       await this.storeState(pageId, Y.encodeStateAsUpdate(doc.ydoc), doc.epoch);
       // Every connected client's edit right is decided again from the page as it now is (a client
@@ -846,9 +870,9 @@ export class YjsCollaborationManager {
   async saveDoc(documentId: string, reason: SaveReason): Promise<SaveOutcome> {
     const doc = this.docs.get(documentId);
     if (!doc) return 'skipped';
-    const run = doc.saving
-      ? doc.saving.then(() => this.writeDoc(doc, reason))
-      : this.writeDoc(doc, reason);
+    // The gate is taken before the blocks are read (see page-body-gate.ts)
+    const write = () => withPageBodyGate(doc.pageId, () => this.writeDoc(doc, reason));
+    const run = doc.saving ? doc.saving.then(write) : write();
     doc.saving = run;
     try {
       return await run;
@@ -995,6 +1019,14 @@ export class YjsCollaborationManager {
 let yjsManager: YjsCollaborationManager | null = null;
 
 /**
+ * Whether a loaded realtime document of this page holds its body: someone is in it, or it has
+ * edits the page does not (a save that is waiting, being written or to be tried again).
+ */
+export function hasOpenDocument(pageId: number): boolean {
+  return yjsManager?.holdsBody(pageId) ?? false;
+}
+
+/**
  * Before a version is restored: what people typed last is saved first, so that the restore keeps it
  * in the page's history. Does nothing when realtime is off.
  */
@@ -1007,13 +1039,19 @@ export async function closeCollaborativeDocs(): Promise<void> {
   await yjsManager?.close();
 }
 
-/** After a restore: push the restored blocks into any open collaborative document. */
-export async function reloadCollaborativeDocs(pageId: number): Promise<void> {
+/**
+ * After a restore or a REST write of the body: push the stored blocks into any loaded
+ * collaborative document.
+ */
+export async function reloadCollaborativeDocs(
+  pageId: number,
+  options?: ReloadOptions
+): Promise<void> {
   if (!yjsManager) return;
   try {
-    await yjsManager.reloadFromDatabase(pageId);
+    await yjsManager.reloadFromDatabase(pageId, options);
   } catch (error) {
-    logger.error('Failed to reload collaborative documents after restore', {
+    logger.error('Failed to reload collaborative documents', {
       pageId,
       error: error instanceof Error ? error.message : 'Unknown error',
     });

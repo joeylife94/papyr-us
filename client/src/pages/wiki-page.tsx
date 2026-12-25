@@ -767,7 +767,15 @@ function EditablePageBody({
       {breadcrumb(title, icon)}
       <header className="mb-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SaveStatus status={shared ? combinedSaveStatus(status, shared.state) : status} />
+          <SaveStatus
+            status={
+              conflict?.realtimeOpen
+                ? 'held'
+                : shared
+                  ? combinedSaveStatus(status, shared.state)
+                  : status
+            }
+          />
         </div>
         {conflict && (
           <SaveConflictNotice
@@ -777,6 +785,7 @@ function EditablePageBody({
             theirs={conflict.page}
             onLoadLatest={() => void handleLoadLatest()}
             onKeepMine={keepMine}
+            realtimeOpen={conflict.realtimeOpen}
           />
         )}
         {cover && (

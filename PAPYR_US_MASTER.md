@@ -4,7 +4,7 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '1.11'
+version: '1.12'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v1.11**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.12**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -1021,9 +1021,44 @@ Linux container, local PostgreSQL 16, Chromium:
 
 ### Known limits
 
-- A REST or API write of the body while its document is loaded is overwritten by the next realtime save.
+- ~~A REST or API write of the body while its document is loaded is overwritten by the next realtime save.~~ Closed in §27.
 - An edit made in the moment between the save before a version restore and the restore itself is replaced by the restore and handed back.
 - An editor older than the server's document version cannot save; its unsaved text is handed back and the page must be reloaded.
 - Edits that the server refuses after the person left the page are kept only in that tab, until the page is opened again there.
 - A block comment posted in the same moment as the first change to an imported page's blocks can end up on a neighbouring block (§24, `settleSeededAnchors`): the comment is checked before that change and inserted after it.
 - Documents are still held in one process (no cross-process sharing).
+
+## 27. REST Body Writes While a Realtime Document Holds the Page (2026-12-24)
+
+### Changed
+
+Closes §26 known limit 1. Lead decision: with `FEATURE_COLLABORATION` on, the REST API refuses a body write to a page whose realtime document holds the body, and keeps it, instead of letting the next realtime save erase it. With the flag off nothing changes.
+
+| Area                 | What exists now                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Refusal              | `PUT /api/pages/:id` and `PUT /api/pages/:id/autosave` carrying `blocks` or `content`, while the page's document has anyone connected, unsaved edits (a pending retry included) or a save in flight: nothing is written (the whole request), 409 `page_revision_conflict` with `realtimeOpen: true`, and the sent body is kept as the version "저장 안 됨: 실시간 편집 중인 페이지" (a content-only body is kept with the blocks derived from it, so restoring it brings it back). Permission checks come first; title- or tag-only writes are unaffected |
+| Allowed writes       | when the document is loaded but idle, an allowed REST body write reloads it from the database, so the next joiner does not write the older document back                                                                                                                                                                                                                                                                                                                                                                                                  |
+| One writer at a time | an in-memory per-page gate orders REST body writes (check, save, reload), realtime saves (read to store) and version restores; text a realtime editor typed while an earlier REST write landed is kept as a version and handed back                                                                                                                                                                                                                                                                                                                       |
+| Client               | the REST fallback editor shows "이 페이지의 실시간 문서가 아직 열려 있어 내 편집은 버전 기록에 보관했습니다." with a link to the history, waits in the conflict state (no resend loop); "keep mine" tries once and is kept again if the document is still open                                                                                                                                                                                                                                                                                            |
+
+Process: one developer package against a brief, two lead decisions during development (content counts as body; the reload of an idle document accepted), one independent review (no blocker; a check-then-write race reproduced and closed with the gate), review fixes, re-run.
+
+### Actually Executed
+
+Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt before browser runs):
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite — 2962 tests **PASS**; unit — 1198 **PASS**;
+- new: `server/tests/page-body-realtime-route.test.ts` (17, real realtime manager; the race, content-only, restore during a save) — failed on the previous heads before each fix; a browser case in `collaboration-sync.spec.ts` (flag on) — failed before;
+- browser, flag on: `collaboration-sync`, `collaboration-concurrent`, `security-collab-access-revocation` — **PASS**; flag off: `gj02`, `page-save-conflict`, `gj04-version-recovery` — **PASS**.
+
+### Not Verified
+
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- Any REST client gets 409 for a body write while anyone, viewers included, has the page's document open; a full-page write with an unchanged body is refused too.
+- A realtime save stuck on the database also holds REST body writes and restores of that page until it ends.
+- The legacy `/collab` channel still writes blocks directly (the editor uses `/yjs`).
+- The gate and the check are per server process.

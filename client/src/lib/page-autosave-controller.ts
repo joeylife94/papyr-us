@@ -23,6 +23,9 @@ import { jsonEqual } from '@shared/json-equal';
  *   and records as a version, so they can be recovered; leaving the page does the same.
  *
  * The server refuses every stale write exactly as before; nothing is merged there.
+ *
+ * It also refuses a body while the page's realtime document holds it (`realtimeOpen`), whatever
+ * the base: that is a conflict at once, with no automatic resend.
  */
 
 /** Fields the autosave endpoint accepts (see PUT /api/pages/:id/autosave). */
@@ -65,6 +68,8 @@ export interface SaveConflict {
    * takes it from the stored page, and the notice shows it as changed elsewhere only.
    */
   mine: PageField[];
+  /** Refused because the page's realtime document holds the body, not because it changed. */
+  realtimeOpen?: boolean;
 }
 
 export interface AutosaveSnapshot {
@@ -256,7 +261,7 @@ export class AutosaveController {
         this.collidingFields(open.page)
       );
       if (next.fields.join() !== open.fields.join() || next.mine.join() !== open.mine.join()) {
-        this.set({ conflict: next });
+        this.set({ conflict: { ...next, realtimeOpen: open.realtimeOpen } });
       }
       return;
     }
@@ -383,9 +388,12 @@ export class AutosaveController {
     this.inFlight = null;
   }
 
-  private request(body: AutosavePatch, keepalive: boolean) {
+  private request(
+    body: AutosavePatch,
+    keepalive: boolean,
+    base = this.guarded ? this.base : undefined
+  ) {
     if (body.blocks) this.sentBodies = [...this.sentBodies, body.blocks].slice(-3);
-    const base = this.guarded ? this.base : undefined;
     return this.fetchImpl(`/api/pages/${this.pageId}/autosave`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -401,7 +409,12 @@ export class AutosaveController {
       if (res.status === 409) {
         const refused = await res.json().catch(() => null);
         if (refused?.code === 'page_revision_conflict' && refused.page) {
-          this.refused(body, refused.page, String(refused.currentRevision));
+          this.refused(
+            body,
+            refused.page,
+            String(refused.currentRevision),
+            refused.realtimeOpen === true
+          );
           return;
         }
       }
@@ -459,10 +472,31 @@ export class AutosaveController {
     return (this.handlers.writing?.() ?? []).filter((field) => !this.elsewhere.has(field));
   }
 
-  private refused(body: AutosavePatch, page: PageWithRevision, currentRevision: string) {
+  private refused(
+    body: AutosavePatch,
+    page: PageWithRevision,
+    currentRevision: string,
+    realtimeOpen: boolean
+  ) {
     const merged = this.withoutElsewhere({ ...body, ...this.pending });
     this.failures = 0;
     this.clearTimers();
+    // The realtime document holds the body: sending it again would be refused again
+    if (realtimeOpen && merged.blocks !== undefined) {
+      this.pending = merged;
+      this.hasPending = true;
+      const others = changedSince(this.knownFor(page), page).filter(
+        (field) => field !== 'blocks' && field in merged
+      );
+      this.set({
+        status: 'conflict',
+        conflict: {
+          ...this.conflictOf(page, currentRevision, ['blocks', ...others]),
+          realtimeOpen,
+        },
+      });
+      return;
+    }
     const decision = decideRefusal({
       known: this.knownFor(page),
       page,
@@ -525,10 +559,13 @@ export class AutosaveController {
    * records the refused text as a version; nothing is written. Best effort.
    */
   private async preserveRefused(keepalive: boolean) {
-    if (!this.snapshot.conflict || !this.hasPending) return;
+    const open = this.snapshot.conflict;
+    if (!open || !this.hasPending) return;
     if (this.pending.title === undefined && this.pending.blocks === undefined) return;
     try {
-      await this.request(this.pending, keepalive);
+      // After a realtime refusal the old base may still be current, and the document closed by
+      // now: a base that matches no revision keeps the text without writing it
+      await this.request(this.pending, keepalive, open.realtimeOpen ? 'unconfirmed' : undefined);
     } catch {
       // The text is still on screen; nothing more can be done from here.
     }

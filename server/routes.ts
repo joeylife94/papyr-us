@@ -94,6 +94,8 @@ import {
   setSessionClosedHandler,
   storagePageSaveStore,
 } from './services/page-save.js';
+import { jsonEqual } from '../shared/json-equal.js';
+import { withPageBodyGate } from './services/page-body-gate.js';
 import { bulkTagChange } from './services/bulk-tags.js';
 import {
   PageRevisionConflictError,
@@ -1043,6 +1045,44 @@ export async function registerRoutes(
     const parsed = baseRevisionSchema.safeParse(value);
     return parsed.success ? parsed.data : null;
   };
+  // A document still loaded after everyone left (or joined while the write was under way) takes
+  // up the body a REST write stored, so that its next save does not replace it
+  const refreshDocuments = async (saved: { before?: WikiPage; after: WikiPage }) => {
+    const { before, after } = saved;
+    // A page stored without blocks opens as the blocks its content describes
+    const fromContent = !(after.blocks as unknown[] | null)?.length;
+    if (
+      jsonEqual(before?.blocks, after.blocks) &&
+      !(fromContent && before?.content !== after.content)
+    )
+      return;
+    const { reloadCollaborativeDocs } = await import('./services/yjs-collaboration.js');
+    await reloadCollaborativeDocs(saved.after.id, { gateHeld: true, keepUnsaved: true });
+  };
+  // A save from REST. With realtime on, one that carries the body holds the page's body gate from
+  // the check to the reload of loaded documents. It is refused when the realtime document holds
+  // the body on arrival (which includes a save being written) or once the gate is free.
+  const saveFromRest = async (
+    pageId: number,
+    update: Parameters<typeof savePage>[2],
+    mode: Parameters<typeof savePage>[3],
+    baseRevision: string | undefined
+  ) => {
+    const carriesBody = update.blocks !== undefined || update.content !== undefined;
+    if (!featureFlags.FEATURE_COLLABORATION || !carriesBody) {
+      return savePage(pageSaveStore, pageId, update, mode, { baseRevision });
+    }
+    const { hasOpenDocument } = await import('./services/yjs-collaboration.js');
+    const heldOnArrival = hasOpenDocument(pageId);
+    return withPageBodyGate(pageId, async () => {
+      const saved = await savePage(pageSaveStore, pageId, update, mode, {
+        baseRevision,
+        bodyInDocument: heldOnArrival || hasOpenDocument(pageId),
+      });
+      if (saved) await refreshDocuments(saved);
+      return saved;
+    });
+  };
   // A page as GET /api/pages/:id answers it: the stored fields plus the revision to base saves on
   // and, per field, which stored value it is (see page-revision.ts).
   const withRevision = <T extends WikiPage>(page: T) => ({
@@ -1052,7 +1092,8 @@ export async function registerRoutes(
   });
   // The 409 for a save based on an older revision: the page exactly as GET answers it now (the
   // caller passed the editor check for this page, which includes reading it), and its revision.
-  const revisionConflictBody = (current: WikiPage) => ({
+  const revisionConflictBody = (current: WikiPage, realtimeOpen = false) => ({
+    ...(realtimeOpen ? { realtimeOpen } : {}),
     message: 'This page was changed by someone else',
     code: 'page_revision_conflict',
     currentRevision: pageRevision(current),
@@ -1234,7 +1275,7 @@ export async function registerRoutes(
 
         // One save pipeline (issue #103 E1): content is derived from blocks when only blocks are
         // sent, and the pre-save state is kept as one version, as before.
-        const saved = await savePage(pageSaveStore, id, updateData, 'manual', { baseRevision });
+        const saved = await saveFromRest(id, updateData, 'manual', baseRevision);
         const page = saved?.after;
 
         if (!page) {
@@ -1275,7 +1316,7 @@ export async function registerRoutes(
         res.json(withRevision(page));
       } catch (error) {
         if (error instanceof PageRevisionConflictError) {
-          return res.status(409).json(revisionConflictBody(error.current));
+          return res.status(409).json(revisionConflictBody(error.current, error.realtimeOpen));
         }
         res.status(400).json(failureBody('Invalid update data', error));
       }
@@ -1317,7 +1358,7 @@ export async function registerRoutes(
       }
       try {
         const { baseRevision, ...changes } = parsed.data;
-        const saved = await savePage(pageSaveStore, id, changes, 'autosave', { baseRevision });
+        const saved = await saveFromRest(id, changes, 'autosave', baseRevision);
         if (!saved) return res.status(404).json({ message: 'Page not found' });
         const { after } = saved;
         res.json({
@@ -1330,7 +1371,7 @@ export async function registerRoutes(
         });
       } catch (error) {
         if (error instanceof PageRevisionConflictError) {
-          return res.status(409).json(revisionConflictBody(error.current));
+          return res.status(409).json(revisionConflictBody(error.current, error.realtimeOpen));
         }
         logger.error('Autosave failed', { pageId: id, error: (error as Error)?.message });
         res.status(500).json({ message: 'Failed to save page' });
@@ -1478,20 +1519,21 @@ export async function registerRoutes(
           './services/yjs-collaboration.js'
         );
         await saveCollaborativeDocs(pageId);
-        await closeSessionForRestore(pageId);
-        const restored = await storage.restorePageVersion(pageId, versionId);
+        // No save is being written while the version replaces the page and documents take it up,
+        // so editors with the page open get the restored blocks, and their next save cannot write
+        // the pre-restore blocks back.
+        const restored = await withPageBodyGate(pageId, async () => {
+          await closeSessionForRestore(pageId);
+          const result = await storage.restorePageVersion(pageId, versionId);
+          if (!('missing' in result)) await reloadCollaborativeDocs(pageId, { gateHeld: true });
+          return result;
+        });
         if ('missing' in restored) {
           return res.status(404).json({
             error: restored.missing === 'version' ? 'Version not found' : 'Page not found',
           });
         }
-        const restoredPage = restored.page;
-
-        // Editors with the page open get the restored blocks, and their next save cannot write
-        // the pre-restore blocks back.
-        await reloadCollaborativeDocs(pageId);
-
-        res.json(restoredPage);
+        res.json(restored.page);
       } catch (error) {
         console.error('Error restoring page version:', error);
         res.status(500).json({ error: 'Failed to restore page version' });

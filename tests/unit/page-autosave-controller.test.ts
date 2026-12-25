@@ -870,3 +870,52 @@ describe('a field saved elsewhere (the body, by the shared document)', () => {
     expect(ctl.sentBlocks().stored).toEqual([blocks]);
   });
 });
+
+describe('a body refused because the realtime document holds it', () => {
+  const blocks = [{ id: 'b1', type: 'paragraph', content: 'x' }] as any;
+  const held = (page: PageWithRevision) =>
+    reply(409, {
+      code: 'page_revision_conflict',
+      realtimeOpen: true,
+      currentRevision: page.revision,
+      page,
+    });
+
+  it('waits as a conflict at once, though the stored body did not change', async () => {
+    const ctl = controller();
+    answers.push(() => held(stored('r1')));
+    ctl.queue({ blocks });
+    await ctl.flush();
+    ctl.queue({ blocks, title: 'T' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(saves()).toHaveLength(1);
+    expect(ctl.getSnapshot().status).toBe('conflict');
+    expect(ctl.getSnapshot().conflict).toMatchObject({ realtimeOpen: true });
+  });
+
+  it('keeps the text on leaving with a base that writes nothing', async () => {
+    const ctl = controller();
+    answers.push(
+      () => held(stored('r1')),
+      () => held(stored('r1'))
+    );
+    ctl.queue({ blocks });
+    await ctl.flush();
+    await ctl.leave();
+    expect(saves()[1].body).toEqual({ blocks, baseRevision: 'unconfirmed' });
+  });
+
+  it('keeping mine saves it on the current revision once the document is closed', async () => {
+    const ctl = controller();
+    answers.push(
+      () => held(stored('r2', rev('x', 'b2'))),
+      () => savedAnswer('r3')
+    );
+    ctl.queue({ blocks });
+    await ctl.flush();
+    ctl.keepMine();
+    await ctl.flushSaved();
+    expect(saves()[1].body).toEqual({ blocks, baseRevision: 'r2' });
+    expect(ctl.getSnapshot().conflict).toBeNull();
+  });
+});

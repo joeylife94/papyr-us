@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import { AlertCircle, AlertTriangle, Check, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -84,7 +85,8 @@ export function PageTitle({
 }
 
 /** `offline`: edits wait in this browser for the server. `refused`: the server does not take them. */
-export type PageSaveStatus = AutosaveStatus | 'offline' | 'refused';
+/** `held`: not written because the page's realtime document holds the body. */
+export type PageSaveStatus = AutosaveStatus | 'offline' | 'refused' | 'held';
 
 /**
  * One status for a page whose body the shared document saves (`shared`) and whose other fields
@@ -114,21 +116,23 @@ export function SaveStatus({ status }: { status: PageSaveStatus }) {
                 ? '저장 실패 · 다시 시도 중'
                 : status === 'conflict'
                   ? '저장되지 않음 · 다른 곳에서 바뀜'
-                  : '';
+                  : status === 'held'
+                    ? '저장되지 않음 · 실시간 편집 중'
+                    : '';
   return (
     <span
       role="status"
       aria-live="polite"
       className={cn(
         'inline-flex min-h-6 items-center gap-1.5 font-mono text-xs',
-        ['error', 'conflict', 'offline', 'refused'].includes(status)
+        ['error', 'conflict', 'offline', 'refused', 'held'].includes(status)
           ? 'text-destructive'
           : 'text-muted-foreground'
       )}
     >
       {status === 'saving' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
       {status === 'saved' && <Check className="h-3.5 w-3.5 text-highlight" aria-hidden="true" />}
-      {['error', 'conflict', 'offline', 'refused'].includes(status) && (
+      {['error', 'conflict', 'offline', 'refused', 'held'].includes(status) && (
         <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
       )}
       {label}
@@ -157,6 +161,8 @@ interface SaveConflictNoticeProps {
   theirs: PageWithRevision;
   onLoadLatest: () => void;
   onKeepMine: () => void;
+  /** Refused because the page is being edited in realtime, not because it changed. */
+  realtimeOpen?: boolean;
 }
 
 const FIELD_LABEL: Record<PageField, string> = {
@@ -204,6 +210,7 @@ export function SaveConflictNotice({
   theirs,
   onLoadLatest,
   onKeepMine,
+  realtimeOpen,
 }: SaveConflictNoticeProps) {
   return (
     <section
@@ -217,13 +224,26 @@ export function SaveConflictNotice({
         <div className="min-w-0 flex-1 space-y-3">
           <div className="space-y-1">
             <h2 id="page-save-conflict-title" className="text-sm font-semibold text-foreground">
-              이 문서가 다른 곳에서 수정되었습니다
+              {realtimeOpen
+                ? '실시간으로 편집 중인 문서입니다'
+                : '이 문서가 다른 곳에서 수정되었습니다'}
             </h2>
             <p className="text-[13px] leading-relaxed text-foreground-secondary">
-              {fields.length > 0
-                ? '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌었고 내가 고친 부분과 겹쳐 저장하지 않았습니다. 자동 저장은 멈췄고, 아래에서 어느 쪽을 쓸지 고를 수 있습니다.'
-                : '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌어 저장하지 않았습니다. 자동 저장은 멈췄고, 어느 쪽을 쓸지 고를 수 있습니다. 내가 고친 부분이 바뀐 부분과 겹치는지는 알 수 없습니다.'}
+              {realtimeOpen
+                ? '이 페이지의 실시간 문서가 아직 열려 있어 내 편집은 버전 기록에 보관했습니다.'
+                : fields.length > 0
+                  ? '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌었고 내가 고친 부분과 겹쳐 저장하지 않았습니다. 자동 저장은 멈췄고, 아래에서 어느 쪽을 쓸지 고를 수 있습니다.'
+                  : '다른 사람, 내 다른 탭이나 창, 자동화 등 다른 곳에서 문서가 바뀌어 저장하지 않았습니다. 자동 저장은 멈췄고, 어느 쪽을 쓸지 고를 수 있습니다. 내가 고친 부분이 바뀐 부분과 겹치는지는 알 수 없습니다.'}
             </p>
+            {realtimeOpen && (
+              <Link
+                to="?history=1"
+                replace
+                className="inline-block text-[13px] font-medium text-highlight underline underline-offset-2"
+              >
+                문서 기록 보기
+              </Link>
+            )}
           </div>
           {fields.map((field) => {
             const [mineText, theirText] = versionsOf(field, mine, theirs);
@@ -278,8 +298,9 @@ export function SaveConflictNotice({
                 내 변경 유지
               </Button>
               <p className="text-xs text-muted-foreground">
-                겹친 부분을 내 내용으로 저장해 저장된 버전을 덮어씁니다. 덮어쓴 제목과 본문은 버전
-                기록에 남습니다.
+                {realtimeOpen
+                  ? '실시간 편집이 끝났으면 바로 저장하고, 아직 편집 중이면 다시 버전 기록에 보관합니다.'
+                  : '겹친 부분을 내 내용으로 저장해 저장된 버전을 덮어씁니다. 덮어쓴 제목과 본문은 버전 기록에 남습니다.'}
               </p>
             </div>
           </div>
