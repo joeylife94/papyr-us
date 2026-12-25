@@ -50,6 +50,8 @@ const AI_ACCESS = read('0025_add_organization_member_ai_access.sql');
 const PAGE_CREATOR = read('0027_add_page_creator.sql');
 // and 0031 (WP7) adds teams.members_can_edit.
 const TEAM_MEMBERS_CAN_EDIT = read('0031_add_team_members_can_edit.sql');
+// and 0034 (WP16a) adds users.password_changed_at.
+const PASSWORD_RESET = read('0034_add_password_reset.sql');
 
 let admin: Pool;
 let scoped: Pool;
@@ -260,6 +262,7 @@ describe('0022 organizations migration (real Postgres)', () => {
     await scoped.query(AI_ACCESS);
     await scoped.query(PAGE_CREATOR);
     await scoped.query(TEAM_MEMBERS_CAN_EDIT);
+    await scoped.query(PASSWORD_RESET);
   });
 });
 

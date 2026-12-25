@@ -2,7 +2,12 @@ import express, { type Express, type Request, Response, NextFunction } from 'exp
 import { parsePageIdParam } from './page-ids.js';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
-import { verifyAccessToken, verifyActiveAccessToken, AccountLookupError } from './auth-tokens.js';
+import {
+  verifyAccessToken,
+  verifyActiveAccessToken,
+  predatesPasswordChange,
+  AccountLookupError,
+} from './auth-tokens.js';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import helmet from 'helmet';
@@ -351,22 +356,26 @@ export function requireTeamMembership(req: AuthRequest, res: Response, next: Nex
 }
 
 type PlatformAdminStore = {
-  getUserAccount(userId: number): Promise<{ email: string; isActive: boolean } | undefined>;
+  getUserAccount(
+    userId: number
+  ): Promise<{ email: string; isActive: boolean; passwordChangedAt?: Date | null } | undefined>;
 };
 
 /**
  * Platform admin (issue #124 X0): an active user account whose email is listed in ADMIN_EMAILS,
  * looked up when the request arrives. A token's own `role` or `email` claim is not trusted, so
- * removing someone from ADMIN_EMAILS or deactivating the account takes effect at once, and a
- * token without a user id never grants admin. There is no shared admin password.
+ * removing someone from ADMIN_EMAILS or deactivating the account takes effect at once. A token
+ * from before the last password change, or without a user id, never grants admin. There is no
+ * shared admin password.
  */
 export async function isPlatformAdmin(
   store: PlatformAdminStore,
-  user: { id?: unknown } | undefined
+  user: { id?: unknown; iat?: unknown } | undefined
 ): Promise<boolean> {
   const userId = Number(user?.id);
   if (!Number.isInteger(userId) || userId <= 0) return false;
   const account = await store.getUserAccount(userId);
+  if (predatesPasswordChange(user?.iat, account?.passwordChangedAt)) return false;
   return Boolean(account?.isActive && config.adminEmails.includes(account.email.toLowerCase()));
 }
 

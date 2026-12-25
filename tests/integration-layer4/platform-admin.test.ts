@@ -45,6 +45,7 @@ beforeAll(async () => {
       provider        VARCHAR(50),
       provider_id     VARCHAR(255),
       is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+      password_changed_at TIMESTAMPTZ,
       created_at      TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at      TIMESTAMP NOT NULL DEFAULT NOW()
     )`);
@@ -74,11 +75,12 @@ afterAll(async () => {
 });
 
 describe('platform admin (real Postgres)', () => {
-  it('getUserAccount returns id, email and active flag, or nothing for an unknown id', async () => {
+  it('getUserAccount returns id, email, active flag and password change time, or nothing', async () => {
     expect(await storage.getUserAccount(ids.owner)).toEqual({
       id: ids.owner,
       email: 'Owner@Example.com',
       isActive: true,
+      passwordChangedAt: null,
     });
     expect(await storage.getUserAccount(ids.former)).toMatchObject({ isActive: false });
     expect(await storage.getUserAccount(999_999)).toBeUndefined();

@@ -27,7 +27,12 @@ import { BLOCK_ID_MAX } from './comment-threads.js';
 import { verifyActiveAccessToken } from '../auth-tokens.js';
 import { config } from '../config.js';
 import type { Block } from '../../shared/schema.js';
-import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
+import {
+  onPageAccessChanged,
+  onPageGrantsChanged,
+  onPageRestored,
+  onSessionsEnded,
+} from './page-access-events.js';
 
 /**
  * Collaboration robustness (Phase 3)
@@ -699,6 +704,16 @@ export class YjsCollaborationManager {
     if (changed) socket.emit('yjs:rights', { canEdit });
   }
 
+  /**
+   * Closes the connections of an account whose sessions ended. The client connects again, which
+   * verifies the session it then has.
+   */
+  closeUserConnections(userId: number): void {
+    for (const socket of Array.from(this.namespace.sockets.values())) {
+      if (Number(socket.data.userId) === userId) socket.conn.close();
+    }
+  }
+
   /** Drops what is kept per socket once it has disconnected. */
   forgetSocket(socket: Socket): void {
     this.joinSeq.delete(socket.id);
@@ -1067,6 +1082,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
   const manager = new YjsCollaborationManager(yjsNamespace, storage, cfg);
   yjsManager = manager;
   // Sessions check page access once at join; check again when a user's access shrinks
+  onSessionsEnded(async (userId) => manager.closeUserConnections(userId));
   onPageAccessChanged((userId) => manager.revalidateUserAccess(userId));
   onPageGrantsChanged((pageId) => manager.revalidatePageAccess(pageId));
   // A page restored from the trash: open documents re-read it and their editors can edit again

@@ -872,9 +872,27 @@ export const users = pgTable('users', {
   provider: varchar('provider', { length: 50 }),
   providerId: varchar('provider_id', { length: 255 }),
   isActive: boolean('is_active').notNull().default(true),
+  /** When the password last changed; a session token issued before this is no session. */
+  passwordChangedAt: timestamp('password_changed_at', { withTimezone: true }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+/** One-time password reset links (WP16a). Only the SHA-256 of a link's token is stored. */
+export const passwordResetTokens = pgTable(
+  'password_reset_tokens',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+  },
+  (table) => ({ userIdIdx: index('password_reset_tokens_user_id_idx').on(table.userId) })
+);
 
 // Saved Views schema for customizable data views (table, kanban, calendar)
 export const savedViews = pgTable('saved_views', {

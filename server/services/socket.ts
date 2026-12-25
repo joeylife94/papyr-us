@@ -6,7 +6,12 @@ import { config } from '../config.js';
 import logger from './logger.js';
 import { isRedisEnabled, getRedisClient, getSubscriberClient } from './redis.js';
 import { createAdapter } from '@socket.io/redis-adapter';
-import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
+import {
+  onPageAccessChanged,
+  onPageGrantsChanged,
+  onPageRestored,
+  onSessionsEnded,
+} from './page-access-events.js';
 
 type SaveReason = 'debounce' | 'interval' | 'ttl' | 'eviction';
 
@@ -699,6 +704,14 @@ export async function setupSocketIO(
       await revalidateCollabPageAccess(collabNamespace, storage, collaborationManager, pageId);
     });
   }
+
+  // A connection was verified once: when its account's sessions end, it is closed and the client
+  // connects again, which verifies the session it then has
+  onSessionsEnded(async (userId) => {
+    for (const socket of collabNamespace.sockets.values()) {
+      if (parsePositiveInt((socket as AuthenticatedSocket).userId) === userId) socket.conn.close();
+    }
+  });
 
   // Check if authentication is required (can be disabled for testing, always on in production)
   const requireAuth = config.isProduction ? true : legacyCfg.requireAuth;

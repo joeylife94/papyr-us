@@ -87,3 +87,32 @@ export async function notifyPageRestored(pageId: number): Promise<void> {
     }
   }
 }
+
+/**
+ * In-process notice that a user's sessions from before now have ended (their password changed).
+ * Long-lived connections verified their session once, so they close and have to connect again,
+ * with a session that is checked anew. Only connections to this process are reached.
+ */
+const sessionListeners = new Set<PageAccessListener>();
+
+export function onSessionsEnded(listener: PageAccessListener): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+/** Resolves once every subscriber has finished; a failing subscriber is logged, not thrown. */
+export async function notifySessionsEnded(userId: number): Promise<void> {
+  const results = await Promise.allSettled(
+    [...sessionListeners].map((listener) => listener(userId))
+  );
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      logger.error('Failed to close realtime connections after sessions ended', {
+        userId,
+        error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+      });
+    }
+  }
+}
