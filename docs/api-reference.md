@@ -17,11 +17,23 @@
 | GET    | `/api/auth/google`          | -      | Google OAuth 시작                          |
 | GET    | `/api/auth/github`          | -      | GitHub OAuth 시작                          |
 | PUT    | `/api/auth/profile`         | JWT    | 프로필 업데이트 (name)                     |
-| POST   | `/api/auth/change-password` | JWT    | 비밀번호 변경                              |
+| POST   | `/api/auth/change-password` | JWT    | 비밀번호 변경 (다른 기기의 세션 종료)      |
+| POST   | `/api/auth/forgot-password` | -      | 재설정 메일 요청 (email)                   |
+| POST   | `/api/auth/reset-password`  | -      | 링크로 비밀번호 재설정 (token, password)   |
 
 - 로그인이 필요한 요청은 토큰의 계정이 지금 활성인지 확인합니다. 비활성이거나 없는 계정의 토큰은 401 `{ message: 'Invalid token' }`이고, 로그인이 선택인 라우트에서는 로그인하지 않은 호출자로 다룹니다.
 - 소셜 로그인 콜백은 시작할 때 만든 `state`가 돌아올 때만 진행하고(`/login?error=oauth_state`), 기존 계정에는 Provider가 인증한 주소로만 로그인합니다(`/login?error=email_unverified`). 자세한 내용은 [sso-guide.md](./sso-guide.md).
 - 공용 횟수 제한(`rlAuth`, `rlAdmin`, `rlUpload`, `rlAI` 등)은 서명이 확인된 access token이면 계정으로, 아니면 요청 주소로 셉니다.
+
+### 비밀번호 변경과 재설정
+
+- 비밀번호를 바꾸거나 재설정하면 그 전에 만들어진 세션(access·refresh token, `/collab`·`/yjs` 연결)은 모두 끝납니다. 변경을 요청한 쪽은 응답의 새 쿠키로 로그인 상태를 유지합니다. Bearer token을 쓰는 클라이언트는 다시 로그인해야 합니다. 비밀번호를 바꾼 적이 없는 계정의 토큰은 그대로 유효합니다.
+- `forgot-password`는 계정이 있는지, 활성인지, 메일이 설정되었는지와 관계없이 같은 200을 돌려줍니다. 메일은 응답 뒤에 보냅니다. 요청 주소별 분당 10회를 넘으면 429이고, 같은 이메일에 15분에 3통을 넘으면 같은 200을 돌려주고 메일은 보내지 않습니다.
+- 링크는 1시간 동안 한 번만 쓸 수 있습니다. 새로 요청해도 먼저 받은 링크는 유효하고, 한 번 재설정하거나 비밀번호를 바꾸면 남은 링크가 모두 끝납니다.
+- `reset-password`는 쓸 수 없는 링크(없음, 사용됨, 만료, 비활성 계정)에 모두 같은 400을 돌려주고, 정책에 맞지 않는 비밀번호에는 400 `password_policy`를 돌려줍니다(링크는 그대로 남음). 성공해도 로그인시키지 않습니다.
+- 두 요청 모두 같은 사이트에서 보낸 JSON만 받습니다(그 밖에는 403).
+- 비밀번호 없이 Google·GitHub로만 로그인하는 계정에는 링크 대신 해당 서비스로 로그인하라는 안내 메일을 보냅니다.
+- 메일이 없는 서버에서는 운영자가 `node scripts/issue-password-reset.mjs <email>`로 링크를 발급합니다.
 
 ### 비밀번호 정책
 

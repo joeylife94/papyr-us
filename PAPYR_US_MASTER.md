@@ -4,7 +4,7 @@ aliases: ['PAPYR_US_MASTER', 'Papyr.us v1.0 Master']
 project: 'Papyr.us'
 type: 'project-master'
 status: 'authoritative-contract'
-version: '1.12'
+version: '1.13'
 target: 'v1.0 + D1 frozen baseline; enterprise readiness (Issue #124), one bounded phase per PR'
 current_phase: 'Issue #124 — X0 and X1 (X1a–X1d) done; the collaboration packages of §10–§22 integrated (§24)'
 priority: 'P1'
@@ -18,7 +18,7 @@ checkpoint_main_sha: 'd2f092b240d5ffe0937dd6d487934e32d5a631f3'
 
 # PAPYR.US MASTER
 
-> **AUTHORITATIVE PROJECT CONTRACT — v1.12**  
+> **AUTHORITATIVE PROJECT CONTRACT — v1.13**  
 > Current repository / Issue / PR / executable evidence overrides historical checkpoints, Scheduled Task prompts, and agent self-report.  
 > The accepted v1.0 product/proof baseline and D1 remain frozen as evidence. Progression after D1 runs as contract Issues under [`AGENTS.md`](AGENTS.md), one bounded phase per PR, and must not rewrite prior accepted evidence or widen buyer-facing claims without a new Proof.
 
@@ -1062,3 +1062,52 @@ Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt b
 - A realtime save stuck on the database also holds REST body writes and restores of that page until it ends.
 - The legacy `/collab` channel still writes blocks directly (the editor uses `/yjs`).
 - The gate and the check are per server process.
+
+## 28. Password Reset, and a Password Change Ends Other Sessions (2026-12-27)
+
+### Changed
+
+There was no way to recover an account whose password was forgotten, and a password change left every other session signed in until its tokens expired.
+
+| Area                 | What exists now                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sessions             | access and refresh tokens carry the account's password version (`users.password_changed_at` in milliseconds, 0 when never changed); a session is accepted only while it equals the account's current one, on REST, refresh, `/collab`, `/yjs` and for platform admins. Every change moves the version strictly forward. Tokens of accounts that never changed a password keep working |
+| Change               | the person who changes the password stays signed in with re-issued cookies; the account's other sessions, open realtime connections (also one whose handshake is under way) and unused reset links end                                                                                                                                                                                |
+| Request              | `POST /api/auth/forgot-password` answers the same for every address and does the account work after answering; limited per client address (429) and per email (same answer, no mail); same-origin JSON only                                                                                                                                                                           |
+| Link                 | 32 random bytes in the URL fragment, only the SHA-256 stored (`password_reset_tokens`), one hour, one use. A new request keeps earlier links; a use or a password change ends them all                                                                                                                                                                                                |
+| Link address         | `APP_BASE_URL`, or the request's host only when it is loopback; otherwise no mail is sent and a warning is logged                                                                                                                                                                                                                                                                     |
+| Reset                | `POST /api/auth/reset-password` answers one 400 for every unusable link, applies the registration password policy, clears cookies and does not sign the person in                                                                                                                                                                                                                     |
+| Without mail         | the operator prints a link with `scripts/issue-password-reset.mjs` (needs database access; ends earlier links). There is no in-app way for an admin to reset someone's password: that would give power over members' accounts and is an owner decision                                                                                                                                |
+| Social-only accounts | no link; the mail says to sign in with the provider                                                                                                                                                                                                                                                                                                                                   |
+| Logs                 | password paths, registration included, log the database error code, never the message (it carries the query's parameters)                                                                                                                                                                                                                                                             |
+
+Process: one developer package against a brief, one independent security review (one blocker: comparing issue times in whole seconds could leave a session made just before the change alive; replaced by the password version, which changed the lead's own decision), review fixes, and the lead's own reading of the session, storage and route code after them.
+
+### Deploy and rollback
+
+- Apply migration `0034` (`npm run db:orgs:prepare`, already part of the Firebat and deploy flows) before the new server starts: account reads need the column.
+- Set `APP_BASE_URL` where mail is configured, or no reset mail is sent.
+- During a rolling deploy, a password change served by an old server ends nothing.
+- Putting back the old application, with or without the down migration, makes sessions that a password change had ended valid again until they expire. The down migration refuses while any password changed in the last 30 days; rolling back only the application is not stopped by that.
+
+### Actually Executed
+
+Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt before browser runs):
+
+- `node scripts/verify-contributor.mjs` — **PASS**; `npx tsc --noEmit` — clean;
+- server suite, unit suite (1198) and the whole Layer 4 suite (661) — **PASS**; migration 0034 applied before and after `drizzle-kit push`, and twice;
+- browser: `password-reset` (twice in a row), `gj01-auth-team-entry`, `auth-deactivated-account`, `organization-invitations`, `signup-mode-server`, `tests/p0` S1 and S5, and with the collaboration flag on `security-collab-access-revocation` — **PASS**;
+- the new session, socket, log, origin and earlier-link tests failed on the code before each fix.
+
+### Not Verified
+
+- real SMTP and real OAuth providers; the operator command inside the Firebat containers;
+- the whole `test:gj` list, Layer 5, Layer 6 and Firebat: CI on the pull request is the reference.
+
+### Known limits
+
+- Realtime connections held by another server process are not closed by a password change until they reconnect.
+- Rate limits follow `RATE_LIMIT_ENABLED` (on by default in production only), are counted per process, and are shared by everyone behind a proxy until `TRUST_PROXY` is set.
+- `client/index.html` loads a third-party development script on every page; the production content policy blocks it. It should be removed.
+- `scripts/apply-organizations-schema.mjs` checks only the host name written in the connection string, not a host given in its query.
+- Not built: email verification, MFA, a list of sessions, in-app resets by an admin.
