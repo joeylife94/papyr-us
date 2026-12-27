@@ -11,6 +11,8 @@ import {
   onPageGrantsChanged,
   onPageRestored,
   onSessionsEnded,
+  sessionEndMark,
+  sessionsEndedSince,
 } from './page-access-events.js';
 
 type SaveReason = 'debounce' | 'interval' | 'ttl' | 'eviction';
@@ -729,6 +731,7 @@ export async function setupSocketIO(
       }
 
       try {
+        (socket.data as any).sessionMark = sessionEndMark();
         // An access token of an account that is not active (read now) is no session
         const decoded = (await verifyActiveAccessToken(token, storage as any)) as {
           id: string | number;
@@ -757,6 +760,13 @@ export async function setupSocketIO(
   }
 
   collabNamespace.on('connection', (socket: AuthenticatedSocket) => {
+    // The account's sessions may have ended while this one was being checked
+    const authenticated = parsePositiveInt(socket.userId);
+    if (authenticated && sessionsEndedSince(authenticated, (socket.data as any).sessionMark)) {
+      socket.conn.close();
+      return;
+    }
+
     logger.info(`[Collab] User connected: ${socket.userEmail} (${socket.id})`);
 
     if (enableNotifications) {

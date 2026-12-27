@@ -146,7 +146,10 @@ export default function ResetPasswordPage() {
         )}
 
         <p className="text-center text-sm">
-          <Link to="/login" className="font-medium text-highlight hover:underline">
+          <Link
+            to="/login"
+            className="inline-flex min-h-6 items-center font-medium text-highlight hover:underline"
+          >
             로그인으로 돌아가기
           </Link>
         </p>

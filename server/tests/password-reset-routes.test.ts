@@ -3,8 +3,9 @@
  * use are proven on real Postgres by tests/integration-layer4/password-reset.test.ts.
  *
  * Rules under test, with ENFORCE_AUTH_WRITES on and off:
- * - a reset request gets one answer whatever the address is, before the account is read or any
- *   mail is sent;
+ * - a reset request is same-origin JSON and gets one answer whatever the address is, before the
+ *   account is read or any mail is sent; no answer of either route may be stored;
+ * - a failing database write leaves no hash, address or token in the log;
  * - the mail carries a one-hour link with the token in the fragment; an account without a password
  *   gets a mail without one; no link is built from a Host header other than a loopback address;
  * - the token is in the mail and nowhere in the logs;
@@ -18,6 +19,9 @@ import cookieParser from 'cookie-parser';
 import http from 'http';
 import request from 'supertest';
 import { createHash } from 'node:crypto';
+import { inspect } from 'node:util';
+import { DrizzleQueryError } from 'drizzle-orm/errors';
+import jwt from 'jsonwebtoken';
 import { AddressInfo } from 'net';
 import { fakeAccountStorage, NEW_PASSWORD, PASSWORD } from './password-fake-storage';
 import { connectionOutcome, openSockets, sessionFrom } from './password-session-helpers';
@@ -34,7 +38,9 @@ vi.mock('../services/email.js', () => mail);
 
 const log = vi.hoisted(() => ({ lines: [] as string[] }));
 vi.mock('../services/logger.js', () => {
-  const write = (...args: unknown[]) => log.lines.push(JSON.stringify(args));
+  // Everything an argument holds, hidden fields of an error included
+  const write = (...args: unknown[]) =>
+    log.lines.push(inspect(args, { depth: 8, showHidden: true }));
   return { default: { info: write, warn: write, error: write, debug: write } };
 });
 
@@ -84,8 +90,8 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  const forgot = (email: unknown) =>
-    request(server).post('/api/auth/forgot-password').send({ email });
+  const forgot = (email: unknown, headers: Record<string, string> = ORIGIN) =>
+    request(server).post('/api/auth/forgot-password').set(headers).send({ email });
   const reset = (body: object, headers: Record<string, string> = ORIGIN) =>
     request(server).post('/api/auth/reset-password').set(headers).send(body);
   /** Lets the work that follows an answer finish. */
@@ -135,7 +141,7 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
 
   it('mails a one-hour link with the token in the fragment and stores only its hash', async () => {
     process.env.APP_BASE_URL = 'https://wiki.example.com/';
-    await forgot(' READER@example.com ');
+    await forgot(' READER@example.com ', { Origin: 'https://wiki.example.com' });
     await settled();
 
     expect(mails()).toHaveLength(1);
@@ -147,14 +153,15 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
   });
 
   it('builds a link from the request only when it was made to a loopback address', async () => {
-    await forgot(fake.account.email);
+    await forgot(fake.account.email, { 'Sec-Fetch-Site': 'same-origin' });
     await settled();
     expect(LINK.exec(mails()[0].text)![1]).toBe(baseUrl);
 
     mail.sendEmail.mockClear();
     fake.storage.issuePasswordResetToken.mockClear();
     for (const host of ['elsewhere.example.net', 'localhost.example.net', 'x@example.net']) {
-      expect((await forgot(fake.account.email).set('Host', host)).status).toBe(200);
+      const headers = { 'Sec-Fetch-Site': 'same-origin', Host: host };
+      expect((await forgot(fake.account.email, headers)).status).toBe(200);
     }
     await settled();
     expect(mail.sendEmail).not.toHaveBeenCalled();
@@ -213,6 +220,92 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     }
   });
 
+  it('refuses a reset request that the application did not make, for any address alike', async () => {
+    const answers: request.Response[] = [];
+    for (const email of [fake.account.email, 'nobody@example.com']) {
+      answers.push(await forgot(email, {}));
+      answers.push(await forgot(email, { ...ORIGIN, 'Sec-Fetch-Site': 'cross-site' }));
+      answers.push(
+        await request(server)
+          .post('/api/auth/forgot-password')
+          .set(ORIGIN)
+          .type('form')
+          .send({ email })
+      );
+    }
+    for (const answer of answers) {
+      expect([answer.status, answer.body]).toEqual([403, answers[0].body]);
+    }
+    await settled();
+    expect(fake.storage.findAccountForPasswordReset).not.toHaveBeenCalled();
+    expect(mail.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('lets no answer of either route be stored', async () => {
+    const token = await issuedToken();
+    const answers = [
+      await forgot('nobody@example.com'),
+      await reset({ token: 'malformed', password: NEW_PASSWORD }),
+      await reset({ token, password: 'short' }),
+      await reset({ token, password: NEW_PASSWORD }),
+    ];
+    expect(answers.map((answer) => answer.headers['cache-control'])).toEqual(
+      Array(4).fill('no-store')
+    );
+  });
+
+  /** A query failure as drizzle reports it: the statement's parameters are in the error. */
+  const failedQuery = (params: unknown[]) =>
+    new DrizzleQueryError(
+      'update "users" set "hashed_password" = $1',
+      params,
+      Object.assign(new Error(`Failing row contains (${params.join(', ')})`), { code: '23514' })
+    );
+
+  it('keeps the hash, address and token of a failing write out of the log', async () => {
+    const secrets: string[] = [];
+    const fail = async (...params: unknown[]) => {
+      secrets.push(...params.filter((param): param is string => typeof param === 'string'));
+      throw failedQuery(params);
+    };
+    const output: string[] = [];
+    const spies = (['log', 'warn', 'error'] as const).map((name) =>
+      vi.spyOn(console, name).mockImplementation((...args) => {
+        output.push(inspect(args, { depth: 8 }));
+      })
+    );
+    try {
+      const token = await issuedToken();
+      fake.storage.resetPasswordWithToken.mockImplementationOnce(fail);
+      expect((await reset({ token, password: NEW_PASSWORD })).status).toBe(500);
+
+      fake.storage.findAccountForPasswordReset.mockImplementationOnce(fail);
+      await forgot(fake.account.email);
+      await settled();
+      fake.storage.issuePasswordResetToken.mockImplementationOnce(async (_id, hash) =>
+        fail(fake.account.email, hash)
+      );
+      await forgot(fake.account.email);
+      await settled();
+
+      fake.storage.changePassword.mockImplementationOnce(fail);
+      const changed = await request(server)
+        .post('/api/auth/change-password')
+        .set('Cookie', `accessToken=${sessionFrom(SECRET, 100).access}`)
+        .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD });
+      expect(changed.status).toBe(500);
+
+      const written = [...output, ...log.lines].join('\n');
+      expect(written).toContain('23514');
+      expect(secrets.length).toBeGreaterThanOrEqual(6);
+      for (const secret of [...secrets, token, fake.account.email]) {
+        expect(written).not.toContain(secret);
+      }
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
+
   it('refuses a request that the application did not make', async () => {
     const token = await issuedToken();
     const body = { token, password: NEW_PASSWORD };
@@ -243,12 +336,11 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
   });
 
   it('gives one 400 for every token that cannot be used', async () => {
-    const replaced = await issuedToken();
+    const earlier = await issuedToken();
     const expired = await issuedToken();
     fake.links.get(createHash('sha256').update(expired).digest('hex'))!.expiresAt = Date.now() - 1;
     const answers = [];
     for (const body of [
-      { token: replaced, password: NEW_PASSWORD },
       { token: expired, password: NEW_PASSWORD },
       { token: 'A'.repeat(43), password: NEW_PASSWORD },
       { token: 'malformed', password: NEW_PASSWORD },
@@ -259,7 +351,9 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     }
     const used = await issuedToken();
     expect((await reset({ token: used, password: NEW_PASSWORD })).status).toBe(200);
+    // The used link, and one the account got before it
     answers.push(await reset({ token: used, password: NEW_PASSWORD }));
+    answers.push(await reset({ token: earlier, password: NEW_PASSWORD }));
     const inactive = await issuedToken();
     fake.account.isActive = false;
     answers.push(await reset({ token: inactive, password: NEW_PASSWORD }));
@@ -332,12 +426,15 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     expect(resets).toEqual([...Array(10).fill(400), 429]);
   });
 
-  it('accepts a session that is newer than the reset', async () => {
+  it('accepts a session of the password the reset set', async () => {
     await reset({ token: await issuedToken(), password: NEW_PASSWORD });
-    const fresh = sessionFrom(SECRET, -1);
+    const current = jwt.sign(
+      { id: fake.account.id, pwd: fake.account.passwordChangedAt!.getTime() },
+      SECRET
+    );
     const answer = await request(server)
       .get('/api/auth/me')
-      .set('Authorization', `Bearer ${fresh.access}`);
+      .set('Authorization', `Bearer ${current}`);
     expect(answer.status).toBe(200);
   });
 });

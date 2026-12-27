@@ -1,8 +1,8 @@
 /**
  * Password reset (WP16a). Registered in server/index.ts before the legacy route bundle.
  *
- * - POST /api/auth/forgot-password answers every request with the same 200 body and does nothing
- *   about the named account before answering. The account is read, and the mail sent, afterwards.
+ * - POST /api/auth/forgot-password takes same-origin JSON only, answers every such request with
+ *   the same 200 body and does nothing about the named account before answering. The account is read, and the mail sent, afterwards.
  *   Limited per client address (429) and per address asked for (same 200, no mail).
  * - POST /api/auth/reset-password uses a link's token once: same-origin JSON only, the sign-up
  *   password rule, one 400 for every token that cannot be used. It signs nobody in.
@@ -11,6 +11,8 @@
  * - A mailed link points at APP_BASE_URL. Without it, only a request made to a loopback address
  *   is used as the base: the Host of any other request is chosen by its sender, so no link is
  *   built from it.
+ * - A failure is logged by its Postgres code only: a query error carries the statement's
+ *   parameters, which here are addresses and hashes.
  * - No route here lets one account act on another's password.
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -20,6 +22,7 @@ import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { passwordProblem } from '../shared/password-policy.js';
 import { config } from './config.js';
+import { postgresErrorOf } from './db-errors.js';
 import {
   buildAddressRateLimiter,
   requireSameOriginJson,
@@ -67,6 +70,9 @@ function resetLinkBase(req: Request): string | null {
 }
 
 type ResetRequest = Request & { resetMailLimited?: boolean };
+
+/** What of a failure may be logged (see the rule above). */
+const failureCode = (error: unknown) => ({ code: postgresErrorOf(error)?.code ?? 'none' });
 
 /** Counts the requests for one address. Past the limit the answer is the same; no mail is sent. */
 function buildResetEmailLimiter(opts: { windowMs: number; max: number }): RequestHandler {
@@ -122,9 +128,7 @@ async function sendResetMail(storage: DBStorage, email: string, base: string | n
         '요청한 적이 없다면 이 메일을 무시하세요. 비밀번호는 바뀌지 않습니다.',
     });
   } catch (error) {
-    logger.error('[PasswordReset] Failed to prepare a reset mail', {
-      error: error instanceof Error ? error.message : 'Unknown error',
-    });
+    logger.error('[PasswordReset] Failed to prepare a reset mail', failureCode(error));
   }
 }
 
@@ -135,6 +139,7 @@ export function registerPasswordResetRoutes(app: Express, storage: DBStorage) {
 
   app.post(
     '/api/auth/forgot-password',
+    requireSameOriginJson,
     rlForgotAddress,
     rlForgotEmail,
     (req: Request, res: Response) => {
@@ -174,9 +179,7 @@ export function registerPasswordResetRoutes(app: Express, storage: DBStorage) {
       res.json({ message: 'Password changed. Sign in with the new password' });
       await notifySessionsEnded(userId);
     } catch (error) {
-      logger.error('[PasswordReset] Failed to reset a password', {
-        error: error instanceof Error ? error.message : 'Unknown error',
-      });
+      logger.error('[PasswordReset] Failed to reset a password', failureCode(error));
       if (!res.headersSent) return res.status(500).json({ message: 'Server error' });
     }
   });

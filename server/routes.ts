@@ -133,8 +133,8 @@ import {
   notifySessionsEnded,
 } from './services/page-access-events.js';
 import { passwordProblem } from '../shared/password-policy.js';
-import { predatesPasswordChange } from './auth-tokens.js';
-import { nowInSeconds, setSessionCookies } from './session-cookies.js';
+import { isOfCurrentPassword } from './auth-tokens.js';
+import { setSessionCookies } from './session-cookies.js';
 import { createUserInDefaultOrganization } from './organizations.js';
 import {
   buildAddressRateLimiter,
@@ -551,37 +551,11 @@ export async function registerRoutes(
         });
       }
 
-      // Issue access token (1 hour) and refresh token (30 days)
-      const role = config.adminEmails.includes(email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: newUser.id, email: newUser.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: newUser.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
+      const { role } = setSessionCookies(res, newUser);
+      res.status(201).json({
+        message: 'User registered successfully',
+        user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
       });
-
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .status(201)
-        .json({
-          message: 'User registered successfully',
-          user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
-        });
     } catch (error: any) {
       logger.error('Registration critical error:', {
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -613,8 +587,6 @@ export async function registerRoutes(
         return res.status(400).json({ message: 'Email and password are required' });
       }
 
-      // The session is dated from before the account is read (see session-cookies.ts)
-      const issuedAt = nowInSeconds();
       const userResult = await storage.db.select().from(users).where(eq(users.email, email));
       if (userResult.length === 0) {
         return res.status(401).json({ message: 'Invalid credentials' });
@@ -633,7 +605,7 @@ export async function registerRoutes(
         return res.status(403).json({ message: 'Account is deactivated' });
       }
 
-      const { role } = setSessionCookies(res, user, issuedAt);
+      const { role } = setSessionCookies(res, user);
 
       if (process.env.E2E_DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production') {
         logger.debug('[E2E DEBUG] login success:', { id: user.id, email: user.email, role });
@@ -664,8 +636,7 @@ export async function registerRoutes(
         return res.status(401).json({ message: 'Invalid refresh token' });
       }
 
-      // Get user info. The new session is dated from before the account is read.
-      const issuedAt = nowInSeconds();
+      // Get user info
       const userResult = await storage.db.select().from(users).where(eq(users.id, payload.id));
 
       if (userResult.length === 0) {
@@ -677,13 +648,13 @@ export async function registerRoutes(
       // last password change
       if (
         !user.isActive ||
-        predatesPasswordChange((payload as { iat?: number }).iat, user.passwordChangedAt)
+        !isOfCurrentPassword((payload as { pwd?: unknown }).pwd, user.passwordChangedAt)
       ) {
         return res.status(401).json({ message: 'Invalid refresh token' });
       }
 
       // Issue new access and refresh tokens (rotation)
-      const { role } = setSessionCookies(res, user, issuedAt);
+      const { role } = setSessionCookies(res, user);
       res.json({
         user: { id: user.id, name: user.name, email: user.email, role },
       });
@@ -777,31 +748,8 @@ export async function registerRoutes(
       if (req.user?.isActive === false) {
         return res.redirect('/login?error=account_deactivated');
       }
-      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: req.user.id, email: req.user.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .redirect(socialSuccessLocation(req));
+      setSessionCookies(res, req.user); // Lax: the callback is a cross-site redirect back
+      res.redirect(socialSuccessLocation(req));
     });
   }
 
@@ -813,31 +761,8 @@ export async function registerRoutes(
       if (req.user?.isActive === false) {
         return res.redirect('/login?error=account_deactivated');
       }
-      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: req.user.id, email: req.user.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .redirect(socialSuccessLocation(req));
+      setSessionCookies(res, req.user); // Lax: the callback is a cross-site redirect back
+      res.redirect(socialSuccessLocation(req));
     });
   }
 
@@ -6023,16 +5948,23 @@ export async function registerRoutes(
 
       const hashedPassword = await bcrypt.hash(newPassword, 12);
       // Ends every session from before now, and the account's unused reset links
-      if (!(await storage.changePassword(user.id, user.hashedPassword, hashedPassword))) {
+      const passwordChangedAt = await storage.changePassword(
+        user.id,
+        user.hashedPassword,
+        hashedPassword
+      );
+      if (!passwordChangedAt) {
         return res.status(401).json({ error: 'Current password is incorrect' });
       }
 
-      // The person who changed it stays signed in; their connections reconnect with these
-      setSessionCookies(res, user, nowInSeconds());
+      // The person who changed it stays signed in, with the version this change stored; their
+      // connections reconnect with these
+      setSessionCookies(res, { id: user.id, email: user.email, passwordChangedAt });
       res.json({ message: 'Password changed successfully' });
       await notifySessionsEnded(user.id);
     } catch (error) {
-      logger.error('Error changing password:', { error });
+      // Not the error itself: a failed query carries its parameters, the new hash among them
+      logger.error('Error changing password:', { code: postgresErrorOf(error)?.code ?? 'none' });
       if (!res.headersSent) res.status(500).json({ error: 'Failed to change password' });
     }
   });

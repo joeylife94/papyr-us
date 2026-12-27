@@ -11,8 +11,9 @@
  * already full control of the server's data.
  *
  * Refused for an account that does not exist, is deactivated, or has no password (Google or GitHub
- * sign-in only), and, like the schema scripts, for non-local database hosts without
- * --allow-remote.
+ * sign-in only), for an APP_BASE_URL that is not an http(s) address, and for a non-local database
+ * host without --allow-remote. The host is the one the connection is made to, which a `host` in the
+ * connection string's query decides.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import pg from 'pg';
@@ -26,6 +27,14 @@ function fail(message) {
   process.exit(1);
 }
 
+function isWebAddress(value) {
+  try {
+    return /^https?:\/\/[^\s]+$/i.test(value) && Boolean(new URL(value).host);
+  } catch {
+    return false;
+  }
+}
+
 const argv = process.argv.slice(2);
 const allowRemote = argv.includes('--allow-remote');
 const emails = argv.filter((arg) => !arg.startsWith('--'));
@@ -36,17 +45,21 @@ const email = emails[0].trim();
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) fail('DATABASE_URL is not set.');
-let host;
-try {
-  host = new URL(databaseUrl).hostname;
-} catch {
-  fail('DATABASE_URL is not a valid URL.');
-}
-if (!allowRemote && !LOCAL_HOSTS.has(host)) {
-  fail(`Refusing to modify non-local database host "${host}".`);
+const configured = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
+if (configured && !isWebAddress(configured)) {
+  fail('APP_BASE_URL must be an http:// or https:// address, such as https://wiki.example.com.');
 }
 
-const client = new pg.Client({ connectionString: databaseUrl });
+let client;
+try {
+  client = new pg.Client({ connectionString: databaseUrl });
+} catch {
+  fail('DATABASE_URL is not a valid connection string.');
+}
+// What pg will connect to; a path is a Unix socket on this machine
+if (!allowRemote && !LOCAL_HOSTS.has(client.host) && !client.host.startsWith('/')) {
+  fail(`Refusing to modify non-local database host "${client.host}".`);
+}
 try {
   await client.connect();
   await client.query('BEGIN');
@@ -88,14 +101,11 @@ try {
   );
   await client.query('COMMIT');
 
-  const configured = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
-  const base = /^https?:\/\/[^\s]+$/i.test(configured)
-    ? configured
-    : `http://localhost:${process.env.PORT || '5001'}`;
+  const base = configured || `http://localhost:${process.env.PORT || '5001'}`;
   console.error(
     `${label} One-time link for ${match.email}, valid until ${expiresAt.toISOString()}:`
   );
-  if (base !== configured) {
+  if (!configured) {
     console.error(
       `${label} APP_BASE_URL is not set; replace the address if the server is elsewhere.`
     );

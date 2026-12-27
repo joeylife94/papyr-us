@@ -4,8 +4,9 @@
 -- forgets when passwords changed: after a rollback, sessions that a password change had ended are
 -- valid again until they expire (an access token within an hour, a refresh token within 30 days).
 --
--- So it refuses, changing nothing, while any password changed within the last 30 days. Does nothing
--- when the column and table are not there.
+-- So it refuses, changing nothing, while any password changed within the last 30 days. It locks
+-- users before it counts, so no change can commit between the count and the drop. Does nothing when
+-- the column and table are not there.
 
 DO $$
 DECLARE
@@ -19,6 +20,7 @@ BEGIN
     SELECT 1 FROM pg_attribute
      WHERE attrelid = to_regclass('users') AND attname = 'password_changed_at' AND NOT attisdropped
   ) THEN
+    LOCK TABLE users IN ACCESS EXCLUSIVE MODE;
     EXECUTE 'SELECT count(*) FROM users WHERE password_changed_at > now() - interval ''30 days'''
       INTO recent;
     IF recent > 0 THEN

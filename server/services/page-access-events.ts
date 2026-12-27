@@ -95,6 +95,23 @@ export async function notifyPageRestored(pageId: number): Promise<void> {
  */
 const sessionListeners = new Set<PageAccessListener>();
 
+/**
+ * A connection is not among the open ones while its session is still being checked, so the notice
+ * cannot reach it. Its handshake takes a mark first and asks afterwards whether the account's
+ * sessions ended since. The last end per account is kept, for a bounded number of accounts: a
+ * mark older than a dropped entry counts as ended, and the client connects again.
+ */
+export const SESSION_END_RECORDS = 1000;
+let sessionEnds = 0;
+let droppedEnds = 0;
+const lastSessionEnd = new Map<number, number>();
+
+export const sessionEndMark = (): number => sessionEnds;
+
+export function sessionsEndedSince(userId: number, mark: number): boolean {
+  return mark < droppedEnds || (lastSessionEnd.get(userId) ?? 0) > mark;
+}
+
 export function onSessionsEnded(listener: PageAccessListener): () => void {
   sessionListeners.add(listener);
   return () => {
@@ -104,6 +121,14 @@ export function onSessionsEnded(listener: PageAccessListener): () => void {
 
 /** Resolves once every subscriber has finished; a failing subscriber is logged, not thrown. */
 export async function notifySessionsEnded(userId: number): Promise<void> {
+  // Recorded before anything is awaited. Re-inserted, so the oldest entry is the first.
+  lastSessionEnd.delete(userId);
+  lastSessionEnd.set(userId, ++sessionEnds);
+  if (lastSessionEnd.size > SESSION_END_RECORDS) {
+    const [oldest, end] = lastSessionEnd.entries().next().value!;
+    lastSessionEnd.delete(oldest);
+    droppedEnds = end;
+  }
   const results = await Promise.allSettled(
     [...sessionListeners].map((listener) => listener(userId))
   );

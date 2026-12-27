@@ -2,7 +2,10 @@
 import jwt from 'jsonwebtoken';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 
-/** An access and a refresh token signed `secondsAgo` seconds ago, as an earlier sign-in's are. */
+/**
+ * An access and a refresh token signed `secondsAgo` seconds ago without a password version, as
+ * the tokens of an account that never changed its password are.
+ */
 export function sessionFrom(secret: string, secondsAgo: number, id = 7) {
   const iat = Math.floor(Date.now() / 1000) - secondsAgo;
   return {
@@ -52,6 +55,10 @@ export async function connectionOutcome(baseUrl: string, namespace: string, toke
     client.close();
   }
 }
+
+/** Why the transport of a connection closed, or 'still open' after `ms`. */
+export const transportClosed = (client: ClientSocket, ms = 3000) =>
+  within<string>(ms, 'still open', (done) => client.io.on('close', (reason) => done(reason)));
 
 /** Open connections to both realtime namespaces; each promise says why the server closed it. */
 export async function openSockets(baseUrl: string, token: string) {

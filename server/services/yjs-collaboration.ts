@@ -32,6 +32,8 @@ import {
   onPageGrantsChanged,
   onPageRestored,
   onSessionsEnded,
+  sessionEndMark,
+  sessionsEndedSince,
 } from './page-access-events.js';
 
 /**
@@ -1101,6 +1103,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
   // The identity is settled before the connection exists, so no event can arrive ahead of it
   yjsNamespace.use(async (socket, next) => {
+    socket.data.sessionMark = sessionEndMark();
     const identity = await getSocketIdentity(socket, cfg, storage);
     socket.data.userId = identity.userId;
     socket.data.userEmail = identity.userEmail;
@@ -1114,6 +1117,12 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     };
 
     const rate = createRateLimiter();
+
+    // The account's sessions may have ended while this one was being checked
+    if (identity.userId && sessionsEndedSince(Number(identity.userId), socket.data.sessionMark)) {
+      socket.conn.close();
+      return;
+    }
 
     if (cfg.requireAuth && !identity.userId) {
       logger.warn('Yjs connection rejected: missing/invalid token', { socketId: socket.id });

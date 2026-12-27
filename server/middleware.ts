@@ -5,7 +5,7 @@ import rateLimit from 'express-rate-limit';
 import {
   verifyAccessToken,
   verifyActiveAccessToken,
-  predatesPasswordChange,
+  isOfCurrentPassword,
   AccountLookupError,
 } from './auth-tokens.js';
 import cookieParser from 'cookie-parser';
@@ -370,12 +370,12 @@ type PlatformAdminStore = {
  */
 export async function isPlatformAdmin(
   store: PlatformAdminStore,
-  user: { id?: unknown; iat?: unknown } | undefined
+  user: { id?: unknown; pwd?: unknown } | undefined
 ): Promise<boolean> {
   const userId = Number(user?.id);
   if (!Number.isInteger(userId) || userId <= 0) return false;
   const account = await store.getUserAccount(userId);
-  if (predatesPasswordChange(user?.iat, account?.passwordChangedAt)) return false;
+  if (!isOfCurrentPassword(user?.pwd, account?.passwordChangedAt)) return false;
   return Boolean(account?.isActive && config.adminEmails.includes(account.email.toLowerCase()));
 }
 

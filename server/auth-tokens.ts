@@ -25,23 +25,29 @@ export type AccountActivityStore = {
 };
 
 /**
- * Whether a token issued at `iat` (seconds) is older than the account's last password change, and
- * so is no session. `iat` has whole seconds, so the time of the change is floored to the second:
- * a token issued in the second of the change is accepted. An account whose password never changed
- * accepts any; after a change, a token that does not say when it was issued is refused.
+ * The version of an account's password: when it last changed, in milliseconds, 0 when it never
+ * did. Every change stores a later time than the one before, so no two passwords of an account
+ * share a version. A session's tokens carry it in `pwd`, taken from the account row that was read
+ * to issue them.
  */
-export function predatesPasswordChange(
-  iat: unknown,
+export function passwordVersion(passwordChangedAt: Date | null | undefined): number {
+  return passwordChangedAt ? passwordChangedAt.getTime() : 0;
+}
+
+/**
+ * Whether a token's `pwd` claim names the password the account has now; a token without the claim
+ * is of the version of a password that never changed. A token for any other version is no session.
+ */
+export function isOfCurrentPassword(
+  claim: unknown,
   passwordChangedAt: Date | null | undefined
 ): boolean {
-  if (!passwordChangedAt) return false;
-  const changedSecond = Math.floor(passwordChangedAt.getTime() / 1000);
-  return typeof iat !== 'number' || !(iat >= changedSecond);
+  return (claim ?? 0) === passwordVersion(passwordChangedAt);
 }
 
 /**
  * A valid token that is no session: its account is deactivated, missing or not named by it, or the
- * password changed after it was issued.
+ * password has changed since it was issued.
  */
 export class InactiveAccountError extends Error {
   constructor() {
@@ -62,9 +68,9 @@ export class AccountLookupError extends Error {
 /**
  * Verifies `token` as an access token of an account that is active now, and returns its payload.
  * The flag is read from storage on every call, so deactivating an account ends its sessions at
- * once, and so is the time of its last password change, which ends the sessions from before it.
+ * once, and so is its password version, so a password change ends the sessions from before it.
  * Throws InactiveAccountError (the account is deactivated or missing, the token names no account,
- * or the token is older than the password), AccountLookupError (the account could not be read) or the verification error of
+ * or the token is of another password version), AccountLookupError (the account could not be read) or the verification error of
  * verifyAccessToken; nothing is accepted on a failure.
  */
 export async function verifyActiveAccessToken(
@@ -81,7 +87,7 @@ export async function verifyActiveAccessToken(
     throw new AccountLookupError(error);
   }
   if (account?.isActive !== true) throw new InactiveAccountError();
-  if (predatesPasswordChange(payload.iat, account.passwordChangedAt)) {
+  if (!isOfCurrentPassword(payload.pwd, account.passwordChangedAt)) {
     throw new InactiveAccountError();
   }
   return payload;

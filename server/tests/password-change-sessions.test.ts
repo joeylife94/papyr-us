@@ -3,26 +3,30 @@
  *
  * Rules under test, over the real routes and Socket.IO connections with storage mocked, with
  * ENFORCE_AUTH_WRITES on and off:
- * - an account whose password never changed keeps every session;
- * - after a change, an access or refresh token issued before it is no session: REST routes
- *   (platform admin included), the refresh route, /collab and /yjs refuse it;
- * - open realtime connections of the account are closed so that they have to connect again;
- * - the person who changed it gets new cookies that work everywhere;
- * - sign-in and refresh date a session from before they read the account.
+ * - a session carries the version of the password it was issued under; a token without one is
+ *   of the version of an account that never changed its password, which keeps every session;
+ * - after a change, an access or refresh token of an earlier version is no session, however close
+ *   to the change it was issued: REST routes (platform admin included), the refresh route,
+ *   /collab and /yjs refuse it;
+ * - open realtime connections of the account are closed so that they have to connect again, those
+ *   whose handshake was still being checked included;
+ * - the person who changed it gets new cookies that work everywhere, until the password changes
+ *   again.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import http from 'http';
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { AddressInfo } from 'net';
-import { fakeAccountStorage, PASSWORD, NEW_PASSWORD } from './password-fake-storage';
+import { fakeAccountStorage, laterThan, PASSWORD, NEW_PASSWORD } from './password-fake-storage';
 import {
   connectionOutcome,
   cookieNamed,
+  connect,
   openSockets,
   sessionFrom,
+  transportClosed,
 } from './password-session-helpers';
 
 const SECRET = 'password-change-sessions-secret';
@@ -133,17 +137,38 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     expect((await me(other.access)).status).toBe(200);
   });
 
+  const sessionOf = (answer: request.Response) => ({
+    access: cookieNamed(answer.headers['set-cookie'], 'accessToken')!,
+    refresh: cookieNamed(answer.headers['set-cookie'], 'refreshToken')!,
+  });
+  const expectEnded = async (session: { access: string; refresh: string }) => {
+    expect((await me(session.access)).status).toBe(401);
+    expect((await refresh(session.refresh)).status).toBe(401);
+  };
+
+  it('refuses a token without a version once the password has changed, whenever signed', async () => {
+    await changePassword(sessionFrom(SECRET, 50).access);
+    await expectEnded(sessionFrom(SECRET, -5));
+  });
+
+  it('ends a session refreshed just before the change', async () => {
+    // Early in a second, so that the refresh and the change both fall within it
+    await new Promise((resolve) => setTimeout(resolve, 1000 - (Date.now() % 1000)));
+    const refreshed = sessionOf(await refresh(sessionFrom(SECRET, 100).refresh));
+    expect((await changePassword(sessionFrom(SECRET, 50).access)).status).toBe(200);
+    await expectEnded(refreshed);
+  });
+
   it.each(['login', 'refresh'])(
-    'dates a session from %s from before the account was read',
+    'ends a session from a %s that read the account before the change became visible',
     async (path) => {
-      // A change that commits while the account is being read
       const select = fake.storage.db.select;
       fake.storage.db.select = () => ({
         from: () => ({
           where: async () => {
             const rows = await select().from().where();
-            await new Promise((resolve) => setTimeout(resolve, 1100));
-            fake.account.passwordChangedAt = new Date();
+            // The change is dated before this read and seen only after it
+            fake.account.passwordChangedAt = new Date(Date.now() - 2000);
             return rows;
           },
         }),
@@ -156,9 +181,68 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
           : await refresh(sessionFrom(SECRET, 100).refresh);
       expect(answer.status).toBe(200);
       fake.storage.db.select = select;
-      const access = cookieNamed(answer.headers['set-cookie'], 'accessToken')!;
-      expect(jwt.decode(access)).toMatchObject({ id: fake.account.id });
-      expect((await me(access)).status).toBe(401);
+      await expectEnded(sessionOf(answer));
     }
   );
+
+  it('ends the new cookies too when the password changes again before they are set', async () => {
+    const change = fake.storage.changePassword;
+    fake.storage.changePassword = async (...args: unknown[]) => {
+      const changed = await change(...args);
+      // A reset that commits between this change and its answer
+      fake.account.passwordChangedAt = laterThan(fake.account.passwordChangedAt);
+      return changed;
+    };
+    const answer = await changePassword(sessionFrom(SECRET, 50).access);
+    expect(answer.status).toBe(200);
+    await expectEnded(sessionOf(answer));
+  });
+
+  it.each(['/collab', '/yjs'])(
+    'closes a %s connection whose session was being checked when the password changed',
+    async (namespace) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let reading!: () => void;
+      const started = new Promise<void>((resolve) => (reading = resolve));
+      fake.storage.getUserAccount.mockImplementationOnce(async () => {
+        // Read before the change, answered after it
+        const before = { ...fake.account };
+        reading();
+        await gate;
+        return before;
+      });
+      const client = connect(baseUrl, namespace, sessionFrom(SECRET, 100).access);
+      try {
+        const closed = transportClosed(client);
+        await started;
+        expect((await changePassword(sessionFrom(SECRET, 50).access)).status).toBe(200);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        release();
+        expect(await closed).not.toBe('still open');
+      } finally {
+        client.close();
+      }
+    },
+    15000
+  );
+});
+
+describe('the record of ended sessions', () => {
+  it('keeps a bounded number of accounts and counts a forgotten one as ended', async () => {
+    vi.resetModules();
+    const events = await import('../services/page-access-events.js');
+    const mark = events.sessionEndMark();
+    await events.notifySessionsEnded(1);
+    expect(events.sessionsEndedSince(1, mark)).toBe(true);
+    expect(events.sessionsEndedSince(2, mark)).toBe(false);
+    expect(events.sessionsEndedSince(1, events.sessionEndMark())).toBe(false);
+
+    for (let userId = 2; userId <= events.SESSION_END_RECORDS + 1; userId += 1) {
+      await events.notifySessionsEnded(userId);
+    }
+    // Account 1's entry made room: a mark from before its end still counts it as ended
+    expect(events.sessionsEndedSince(1, mark)).toBe(true);
+    expect(events.sessionsEndedSince(1, events.sessionEndMark())).toBe(false);
+  });
 });

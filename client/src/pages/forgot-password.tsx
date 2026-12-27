@@ -41,12 +41,17 @@ export default function ForgotPasswordPage() {
       <div className="w-full max-w-md space-y-6 rounded-lg bg-card p-6 text-card-foreground shadow-md sm:p-8">
         <h1 className="text-center text-2xl font-bold">비밀번호 재설정</h1>
 
-        {state === 'sent' ? (
-          <p role="status" className="text-sm" data-testid="forgot-password-sent">
-            이 주소의 계정이 있으면 다음에 할 일을 알려 주는 메일을 보냅니다. 메일이 오지 않으면 이
-            서버의 운영자에게 문의하세요.
-          </p>
-        ) : (
+        {/* Always present, so that screen readers announce the text when it appears */}
+        <p
+          role="status"
+          className={state === 'sent' ? 'text-sm' : 'sr-only'}
+          data-testid="forgot-password-sent"
+        >
+          {state === 'sent' &&
+            '이 주소의 계정이 있으면 다음에 할 일을 알려 주는 메일을 보냅니다. 메일이 오지 않으면 이 서버의 운영자에게 문의하세요.'}
+        </p>
+
+        {state !== 'sent' && (
           <form onSubmit={handleSubmit} className="space-y-4">
             <p className="text-sm text-muted-foreground">
               계정의 이메일 주소를 입력하면 재설정 링크를 메일로 보냅니다. 메일이 오지 않으면 이
@@ -80,7 +85,10 @@ export default function ForgotPasswordPage() {
         )}
 
         <p className="text-center text-sm">
-          <Link to="/login" className="font-medium text-highlight hover:underline">
+          <Link
+            to="/login"
+            className="inline-flex min-h-6 items-center font-medium text-highlight hover:underline"
+          >
             로그인으로 돌아가기
           </Link>
         </p>

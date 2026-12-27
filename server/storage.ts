@@ -2918,8 +2918,9 @@ export class DBStorage {
   }
 
   /**
-   * Stores a new reset link for an active account that has a password, and invalidates the
-   * account's earlier unused ones. False when the account may not have one.
+   * Stores a new reset link for an active account that has a password. Earlier links stay usable:
+   * anyone can ask for a link, and asking must not end one the account holder has. A use and a
+   * password change end them all. False when the account may not have one.
    */
   async issuePasswordResetToken(
     userId: number,
@@ -2934,10 +2935,6 @@ export class DBStorage {
         .for('no key update');
       if (!account?.isActive || !account.hashedPassword) return false;
       const now = new Date();
-      await tx
-        .update(passwordResetTokens)
-        .set({ usedAt: now })
-        .where(and(eq(passwordResetTokens.userId, userId), isNull(passwordResetTokens.usedAt)));
       await tx.insert(passwordResetTokens).values({
         userId,
         tokenHash,
@@ -2979,29 +2976,37 @@ export class DBStorage {
   }
 
   /**
-   * Replaces the password an account had when its current one was checked. False, changing
-   * nothing, when it is no longer that one (another change or a reset came first).
+   * Replaces the password an account had when its current one was checked, and returns the time
+   * of the change. Null, changing nothing, when it is no longer that one (another change or a
+   * reset came first).
    */
   async changePassword(
     userId: number,
     checkedHashedPassword: string,
     hashedPassword: string
-  ): Promise<boolean> {
+  ): Promise<Date | null> {
     return this.db.transaction(async (tx: any) => {
       const [account] = await tx
         .select({ isActive: users.isActive, hashedPassword: users.hashedPassword })
         .from(users)
         .where(eq(users.id, userId))
         .for('no key update');
-      if (!account?.isActive || account.hashedPassword !== checkedHashedPassword) return false;
-      await this.writePassword(tx, userId, hashedPassword);
-      return true;
+      if (!account?.isActive || account.hashedPassword !== checkedHashedPassword) return null;
+      return this.writePassword(tx, userId, hashedPassword);
     });
   }
 
-  /** The new password, the time sessions end from, and the end of the account's reset links. */
-  private async writePassword(tx: any, userId: number, hashedPassword: string): Promise<void> {
-    const now = new Date();
+  /**
+   * The new password, the time of the change and the end of the account's reset links. The time
+   * is the version sessions carry, so it is always later than the one stored before, also within
+   * one millisecond or with a clock set back. The caller holds the account's row lock.
+   */
+  private async writePassword(tx: any, userId: number, hashedPassword: string): Promise<Date> {
+    const [{ previous }] = await tx
+      .select({ previous: users.passwordChangedAt })
+      .from(users)
+      .where(eq(users.id, userId));
+    const now = new Date(Math.max(Date.now(), (previous?.getTime() ?? 0) + 1));
     await tx
       .update(users)
       .set({ hashedPassword, passwordChangedAt: now, updatedAt: now })
@@ -3010,6 +3015,7 @@ export class DBStorage {
       .update(passwordResetTokens)
       .set({ usedAt: now })
       .where(and(eq(passwordResetTokens.userId, userId), isNull(passwordResetTokens.usedAt)));
+    return now;
   }
 
   /** The account behind a token's user id, for checks made at request time (issue #124 X0). */

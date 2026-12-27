@@ -6,9 +6,12 @@
  *     tables created first from that declaration (the statements drizzle-kit derives for push) as
  *     they are; a database without users is left alone;
  *   - down refuses while a password changed in the last 30 days, and otherwise drops both;
- *   - a link is used once, also by uses that overlap; an expired one is refused; a new link and a
- *     password change invalidate the earlier ones; links go with their account;
- *   - the operator script stores a link like any other and refuses accounts that may not have one.
+ *   - a link is used once, also by uses that overlap; an expired one is refused; a mailed request
+ *     keeps the earlier links, also when its mail fails; a use and a password change end them all;
+ *     links go with their account;
+ *   - every password change stores a later time than the one before;
+ *   - the operator script stores a link like any other, ends the earlier ones, and refuses accounts
+ *     that may not have one, remote hosts and a malformed APP_BASE_URL.
  *
  * The tables live in their own schema so this file can run next to the other Layer 4 files.
  */
@@ -17,11 +20,19 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import express from 'express';
+import request from 'supertest';
 import { Pool } from 'pg';
 import { getTableConfig } from 'drizzle-orm/pg-core';
 import { passwordResetTokens, users } from '../../shared/schema';
 import { addOrganizations } from './organizations-fixture';
+
+const mail = vi.hoisted(() => ({
+  isEmailConfigured: vi.fn(() => true),
+  sendEmail: vi.fn(async (_message: { to: string; text: string }) => ({ sent: true })),
+}));
+vi.mock('../../server/services/email.js', () => mail);
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
@@ -164,6 +175,29 @@ describe('migration 0034', () => {
     }
   });
 
+  it('down counts only once no change can commit behind the count', async () => {
+    await scoped.query('UPDATE users SET password_changed_at = NULL');
+    const id = await createAccount('locked@example.com');
+    const change = await scoped.connect();
+    const down = await scoped.connect();
+    try {
+      await change.query('BEGIN');
+      await change.query('UPDATE users SET password_changed_at = now() WHERE id = $1', [id]);
+      const outcome = down.query(DOWN).then(
+        () => 'dropped',
+        (error) => String(error.message)
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await change.query('COMMIT');
+      expect(await outcome).toMatch(/0034 down refused/);
+    } finally {
+      change.release();
+      down.release();
+      await scoped.query(UP);
+      await scoped.query('UPDATE users SET password_changed_at = NULL');
+    }
+  });
+
   it('down refuses while a password changed in the last 30 days, then drops both', async () => {
     const id = await createAccount('down@example.com');
     await storage.issuePasswordResetToken(id, newHash(), HOUR);
@@ -262,14 +296,65 @@ describe('reset links in DBStorage', () => {
     expect([row.hashed_password, row.password_changed_at]).toEqual(['old-hash', null]);
   });
 
-  it('invalidates the earlier links when a new one is issued', async () => {
-    const id = await createAccount('replace@example.com');
-    const [first, second] = [newHash(), newHash()];
-    await storage.issuePasswordResetToken(id, first, HOUR);
-    await storage.issuePasswordResetToken(id, second, HOUR);
-    expect(await unused(id)).toEqual([second]);
-    expect(await storage.resetPasswordWithToken(first, 'new-hash')).toBeNull();
-    expect(await storage.resetPasswordWithToken(second, 'new-hash')).toBe(id);
+  it('keeps the earlier links when a new one is issued, and ends them all at a use', async () => {
+    const id = await createAccount('several@example.com');
+    const [first, second, third] = [newHash(), newHash(), newHash()];
+    for (const link of [first, second, third]) {
+      await storage.issuePasswordResetToken(id, link, HOUR);
+    }
+    expect((await unused(id)).sort()).toEqual([first, second, third].sort());
+    expect(await storage.resetPasswordWithToken(first, 'new-hash')).toBe(id);
+    expect(await unused(id)).toEqual([]);
+    for (const link of [second, third]) {
+      expect(await storage.resetPasswordWithToken(link, 'again')).toBeNull();
+    }
+  });
+
+  it('leaves the first mailed link working when the mail of the next request fails', async () => {
+    const id = await createAccount('mailed@example.com');
+    const { registerPasswordResetRoutes } = await import('../../server/password-reset-routes.js');
+    const app = express();
+    app.use(express.json());
+    registerPasswordResetRoutes(app, storage);
+    const ask = () =>
+      request(app)
+        .post('/api/auth/forgot-password')
+        .set('Sec-Fetch-Site', 'same-origin')
+        .set('Host', 'localhost')
+        .send({ email: 'mailed@example.com' });
+
+    await ask();
+    await vi.waitFor(() => expect(mail.sendEmail).toHaveBeenCalledTimes(1));
+    mail.sendEmail.mockResolvedValueOnce({ sent: false });
+    await ask();
+    await vi.waitFor(() => expect(mail.sendEmail).toHaveBeenCalledTimes(2));
+
+    const token = /#token=([A-Za-z0-9_-]{43})/.exec(mail.sendEmail.mock.calls[0][0].text)![1];
+    expect(await storage.resetPasswordWithToken(hash(token), 'new-hash')).toBe(id);
+  });
+
+  it('stores a later time at every change, within a millisecond and with the clock behind', async () => {
+    const id = await createAccount('versions@example.com');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const times: number[] = [];
+    const change = async (from: string, to: string) => {
+      const changed = await storage.changePassword(id, from, to);
+      expect(changed).toEqual((await account(id)).password_changed_at);
+      times.push(changed.getTime());
+    };
+    try {
+      await change('old-hash', 'one');
+      await change('one', 'two');
+      clock.mockReturnValue(1_700_000_000_000);
+      await change('two', 'three');
+      const link = newHash();
+      await storage.issuePasswordResetToken(id, link, HOUR);
+      expect(await storage.resetPasswordWithToken(link, 'four')).toBe(id);
+      times.push((await account(id)).password_changed_at.getTime());
+    } finally {
+      clock.mockRestore();
+    }
+    expect(times).toEqual([0, 1, 2, 3].map((step) => 1_800_000_000_000 + step));
   });
 
   it('gives no link to a deactivated account or one without a password', async () => {
@@ -286,11 +371,11 @@ describe('reset links in DBStorage', () => {
     const id = await createAccount('change@example.com');
     const link = newHash();
     await storage.issuePasswordResetToken(id, link, HOUR);
-    expect(await storage.changePassword(id, 'some-other-hash', 'new-hash')).toBe(false);
+    expect(await storage.changePassword(id, 'some-other-hash', 'new-hash')).toBeNull();
     expect((await account(id)).password_changed_at).toBeNull();
     expect(await unused(id)).toEqual([link]);
 
-    expect(await storage.changePassword(id, 'old-hash', 'new-hash')).toBe(true);
+    expect(await storage.changePassword(id, 'old-hash', 'new-hash')).toBeInstanceOf(Date);
     expect((await account(id)).password_changed_at).toBeInstanceOf(Date);
     expect(await storage.resetPasswordWithToken(link, 'from-link')).toBeNull();
     expect((await account(id)).hashed_password).toBe('new-hash');
@@ -346,6 +431,36 @@ describe('scripts/issue-password-reset.mjs', () => {
     );
     expect(rows[0].seconds).toBe(3600);
     expect(await storage.resetPasswordWithToken(hash(match![1]), 'new-hash')).toBe(id);
+  });
+
+  it('ends the earlier links of the account', async () => {
+    const id = await createAccount('script-again@example.com');
+    const earlier = newHash();
+    await storage.issuePasswordResetToken(id, earlier, HOUR);
+    expect(refused(['script-again@example.com']).status).toBe(0);
+    expect(await unused(id)).toHaveLength(1);
+    expect(await unused(id)).not.toContain(earlier);
+  });
+
+  it.each(['wiki.example.com', 'ftp://wiki.example.com', 'https://'])(
+    'stops with an error, storing nothing, when APP_BASE_URL is %s',
+    async (base) => {
+      const id = await createAccount(`script-base-${base.length}@example.com`);
+      const run = refused([`script-base-${base.length}@example.com`], { APP_BASE_URL: base });
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe('');
+      expect(run.stderr).toContain('APP_BASE_URL');
+      expect(run.stderr).not.toContain('is not set');
+      expect(await unused(id)).toEqual([]);
+    }
+  );
+
+  it('refuses a connection string whose query names a remote host', async () => {
+    const url = new URL(scopedUrl);
+    url.searchParams.set('host', 'db.example.invalid');
+    const run = refused(['script@example.com'], { DATABASE_URL: url.toString() });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('Refusing to modify non-local database host "db.example.invalid"');
   });
 
   it('refuses unknown, deactivated and provider-only accounts, and remote hosts', async () => {

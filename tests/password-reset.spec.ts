@@ -49,6 +49,13 @@ test.describe('Password reset', () => {
       expect(await overflow()).toBeLessThanOrEqual(0);
       await forgotLink.press('Enter');
       await expect(page).toHaveURL(/\/forgot-password$/);
+      // The place the confirmation appears in is there before it does, so it is announced
+      const confirmationRegion = page.getByTestId('forgot-password-sent');
+      await expect(confirmationRegion).toHaveAttribute('role', 'status');
+      await expect(confirmationRegion).toBeEmpty();
+      const backHeight = async () =>
+        (await page.getByRole('link', { name: '로그인으로 돌아가기' }).boundingBox())!.height;
+      expect(await backHeight()).toBeGreaterThanOrEqual(24);
       await expect(page.getByLabel('이메일')).toBeFocused();
       expect(await overflow()).toBeLessThanOrEqual(0);
       await page.keyboard.type(user.email);
@@ -71,6 +78,7 @@ test.describe('Password reset', () => {
       const password = page.getByLabel('새 비밀번호', { exact: true });
       const confirmation = page.getByLabel('새 비밀번호 확인');
       await expect(password).toBeFocused();
+      expect(await backHeight()).toBeGreaterThanOrEqual(24);
       expect(await overflow()).toBeLessThanOrEqual(0);
 
       // A mismatch is said at the field it belongs to

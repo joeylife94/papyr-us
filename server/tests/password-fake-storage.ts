@@ -10,6 +10,10 @@ import { buildMockStorage } from './test-storage-helper';
 export const PASSWORD = 'Old-password1!';
 export const NEW_PASSWORD = 'New-password2!';
 
+/** A time after `previous`, as the storage gives every password change. */
+export const laterThan = (previous: Date | null) =>
+  new Date(Math.max(Date.now(), (previous?.getTime() ?? 0) + 1));
+
 export type FakeAccount = {
   id: number;
   name: string;
@@ -33,8 +37,9 @@ export async function fakeAccountStorage(actualStorageModule: unknown, seed: Par
   const storage: any = buildMockStorage(actualStorageModule);
   const write = (hashedPassword: string) => {
     account.hashedPassword = hashedPassword;
-    account.passwordChangedAt = new Date();
+    account.passwordChangedAt = laterThan(account.passwordChangedAt);
     links.forEach((link) => (link.used = true));
+    return account.passwordChangedAt;
   };
 
   const matches = (id: number) => (id === account.id ? { ...account } : undefined);
@@ -50,7 +55,6 @@ export async function fakeAccountStorage(actualStorageModule: unknown, seed: Par
       : undefined
   );
   storage.issuePasswordResetToken = vi.fn(async (_id: number, hash: string, lifetime: number) => {
-    links.forEach((link) => (link.used = true));
     links.set(hash, { expiresAt: Date.now() + lifetime, used: false });
     return true;
   });
@@ -61,9 +65,8 @@ export async function fakeAccountStorage(actualStorageModule: unknown, seed: Par
     return account.id;
   });
   storage.changePassword = vi.fn(async (_id: number, checked: string, hashedPassword: string) => {
-    if (checked !== account.hashedPassword) return false;
-    write(hashedPassword);
-    return true;
+    if (checked !== account.hashedPassword) return null;
+    return write(hashedPassword);
   });
   storage.getUnreadNotificationCount = vi.fn(async () => 0);
   storage.getUserOrganizationId = vi.fn(async () => 1);
