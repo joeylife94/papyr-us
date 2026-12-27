@@ -306,6 +306,29 @@ describe.each(['true', 'false'])('with ENFORCE_AUTH_WRITES=%s', (enforce) => {
     }
   });
 
+  it('keeps the hash and address of a failing registration out of the log', async () => {
+    const secrets = ['$2b$12$hashOfTheNewPassword', 'newcomer@example.com'];
+    const db = fake.storage.db;
+    fake.storage.db = {
+      ...db,
+      select: () => ({ from: () => ({ where: async () => [] }) }),
+      insert: () => {
+        throw failedQuery(secrets);
+      },
+    };
+    try {
+      const registered = await request(server)
+        .post('/api/auth/register')
+        .send({ name: 'Newcomer', email: secrets[1], password: NEW_PASSWORD });
+      expect(registered.status).toBe(500);
+      const written = log.lines.join('\n');
+      for (const secret of secrets) expect(written).not.toContain(secret);
+      expect(written).toContain('23514');
+    } finally {
+      fake.storage.db = db;
+    }
+  });
+
   it('refuses a request that the application did not make', async () => {
     const token = await issuedToken();
     const body = { token, password: NEW_PASSWORD };

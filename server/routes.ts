@@ -557,10 +557,10 @@ export async function registerRoutes(
         user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
       });
     } catch (error: any) {
+      // Not the message or stack: a failed query carries its parameters, the new hash among them
       logger.error('Registration critical error:', {
-        error: error instanceof Error ? error.message : 'Unknown error',
-        code: error.code,
-        stack: error instanceof Error ? error.stack : undefined,
+        name: error instanceof Error ? error.name : 'unknown',
+        code: postgresErrorOf(error)?.code ?? 'none',
       });
       if (error?.name === 'EmailTakenError') {
         return res.status(409).json({ message: 'User with this email already exists' });
