@@ -52,6 +52,17 @@ FIREBAT_SEED_ADMIN_PASSWORD=<strong password>
 
 The seed is idempotent: it creates the account only when the email does not already exist and never rotates an existing password.
 
+## Resetting a password
+
+"비밀번호를 잊으셨나요?" on the login page mails a link when `EMAIL_HOST`, `EMAIL_USER`, `EMAIL_PASS` and `APP_BASE_URL` are set in `.env.firebat`. Without them no mail is sent. Print a one-time link instead; it is valid for one hour and ends the account's earlier links:
+
+```bash
+docker compose --env-file .env.firebat -f compose.firebat.yml run --rm migrate \
+  node scripts/issue-password-reset.mjs person@example.com --allow-remote
+```
+
+The `migrate` service is used because the application image does not contain the scripts. `--allow-remote` is needed because the database host inside the network is `db`. Give the link to the account's owner only: whoever holds it can set the password. Without `APP_BASE_URL` the link starts with `http://localhost:…`; replace that part with the address people use.
+
 ## Verification
 
 ```bash

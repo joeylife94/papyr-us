@@ -67,7 +67,9 @@ export async function http(input: RequestInfo | URL, init: RequestInit = {}) {
     }
     // Redirect to login
     const current = window.location.pathname + window.location.search;
-    if (!current.startsWith('/login') && !current.startsWith('/register')) {
+    // Pages a signed-out person works on: leaving one would lose what they are doing
+    const signedOutPage = /^\/(login|register|forgot-password|reset-password)/.test(current);
+    if (!signedOutPage) {
       const url = new URL('/login', window.location.origin);
       url.searchParams.set('redirect', current);
       window.location.replace(url.toString());

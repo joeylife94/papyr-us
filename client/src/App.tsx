@@ -39,6 +39,8 @@ import AutomationPage from '@/pages/automation';
 import NotFound from '@/pages/not-found';
 import SharedPage from '@/pages/shared-page';
 import LoginPage from '@/pages/login';
+import ForgotPasswordPage from '@/pages/forgot-password';
+import ResetPasswordPage from '@/pages/reset-password';
 import RegisterPage from '@/pages/register';
 import JoinPage from '@/pages/join';
 import { FeatureGate } from '@/components/FeatureGate';
@@ -173,6 +175,8 @@ function App() {
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="/register" element={<RegisterPage />} />
                   <Route path="/join" element={<JoinPage />} />
+                  <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                  <Route path="/reset-password" element={<ResetPasswordPage />} />
                   <Route path="/share/:token" element={<SharedPage />} />
                   <Route element={<ProtectedRoute />}>
                     <Route element={<AppLayout />}>

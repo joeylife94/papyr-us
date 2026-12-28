@@ -6,7 +6,14 @@ import { config } from '../config.js';
 import logger from './logger.js';
 import { isRedisEnabled, getRedisClient, getSubscriberClient } from './redis.js';
 import { createAdapter } from '@socket.io/redis-adapter';
-import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
+import {
+  onPageAccessChanged,
+  onPageGrantsChanged,
+  onPageRestored,
+  onSessionsEnded,
+  sessionEndMark,
+  sessionsEndedSince,
+} from './page-access-events.js';
 
 type SaveReason = 'debounce' | 'interval' | 'ttl' | 'eviction';
 
@@ -700,6 +707,14 @@ export async function setupSocketIO(
     });
   }
 
+  // A connection was verified once: when its account's sessions end, it is closed and the client
+  // connects again, which verifies the session it then has
+  onSessionsEnded(async (userId) => {
+    for (const socket of collabNamespace.sockets.values()) {
+      if (parsePositiveInt((socket as AuthenticatedSocket).userId) === userId) socket.conn.close();
+    }
+  });
+
   // Check if authentication is required (can be disabled for testing, always on in production)
   const requireAuth = config.isProduction ? true : legacyCfg.requireAuth;
 
@@ -716,6 +731,7 @@ export async function setupSocketIO(
       }
 
       try {
+        (socket.data as any).sessionMark = sessionEndMark();
         // An access token of an account that is not active (read now) is no session
         const decoded = (await verifyActiveAccessToken(token, storage as any)) as {
           id: string | number;
@@ -744,6 +760,13 @@ export async function setupSocketIO(
   }
 
   collabNamespace.on('connection', (socket: AuthenticatedSocket) => {
+    // The account's sessions may have ended while this one was being checked
+    const authenticated = parsePositiveInt(socket.userId);
+    if (authenticated && sessionsEndedSince(authenticated, (socket.data as any).sessionMark)) {
+      socket.conn.close();
+      return;
+    }
+
     logger.info(`[Collab] User connected: ${socket.userEmail} (${socket.id})`);
 
     if (enableNotifications) {

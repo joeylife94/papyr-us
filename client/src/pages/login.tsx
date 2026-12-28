@@ -137,6 +137,11 @@ export default function LoginPage() {
               required
               className="bg-input"
             />
+            <p className="mt-2 text-right text-sm">
+              <Link to="/forgot-password" className="font-medium text-highlight hover:underline">
+                비밀번호를 잊으셨나요?
+              </Link>
+            </p>
           </div>
           <Button type="submit" className="w-full">
             Login with Email

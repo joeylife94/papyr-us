@@ -66,6 +66,7 @@ import {
   syncedBlocks,
   syncedBlockReferences,
   users,
+  passwordResetTokens,
   calendarEvents,
   directories,
   comments,
@@ -2889,12 +2890,147 @@ export class DBStorage {
     return bcrypt.compare(password, team.password);
   }
 
+  // Passwords and reset links (WP16a). Each writer locks the account's row first and its reset
+  // links second, so two of them never wait on each other in a circle.
+
+  /**
+   * The account a reset request names: the address as written, else the only account whose
+   * address matches it ignoring case (none when several do).
+   */
+  async findAccountForPasswordReset(
+    email: string
+  ): Promise<{ id: number; email: string; isActive: boolean; hasPassword: boolean } | undefined> {
+    const matches = await this.db
+      .select({
+        id: users.id,
+        email: users.email,
+        isActive: users.isActive,
+        hashedPassword: users.hashedPassword,
+      })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${email.toLowerCase()}`);
+    const match =
+      matches.find((row: { email: string }) => row.email === email) ??
+      (matches.length === 1 ? matches[0] : undefined);
+    if (!match) return undefined;
+    const { hashedPassword, ...account } = match;
+    return { ...account, hasPassword: Boolean(hashedPassword) };
+  }
+
+  /**
+   * Stores a new reset link for an active account that has a password. Earlier links stay usable:
+   * anyone can ask for a link, and asking must not end one the account holder has. A use and a
+   * password change end them all. False when the account may not have one.
+   */
+  async issuePasswordResetToken(
+    userId: number,
+    tokenHash: string,
+    lifetimeMs: number
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx: any) => {
+      const [account] = await tx
+        .select({ isActive: users.isActive, hashedPassword: users.hashedPassword })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('no key update');
+      if (!account?.isActive || !account.hashedPassword) return false;
+      const now = new Date();
+      await tx.insert(passwordResetTokens).values({
+        userId,
+        tokenHash,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + lifetimeMs),
+      });
+      return true;
+    });
+  }
+
+  /**
+   * Uses a reset link: sets the password, records when, and invalidates every link of the account,
+   * in one transaction. Returns the account's id, or null when the link is unknown, used or
+   * expired, or its account is not active or has no password; nothing changes then.
+   */
+  async resetPasswordWithToken(tokenHash: string, hashedPassword: string): Promise<number | null> {
+    return this.db.transaction(async (tx: any) => {
+      const [named] = await tx
+        .select({ userId: passwordResetTokens.userId })
+        .from(passwordResetTokens)
+        .where(eq(passwordResetTokens.tokenHash, tokenHash));
+      if (!named) return null;
+      const [account] = await tx
+        .select({ isActive: users.isActive, hashedPassword: users.hashedPassword })
+        .from(users)
+        .where(eq(users.id, named.userId))
+        .for('no key update');
+      // Read under the lock: another use of the link may have committed meanwhile
+      const [link] = await tx
+        .select({ expiresAt: passwordResetTokens.expiresAt, usedAt: passwordResetTokens.usedAt })
+        .from(passwordResetTokens)
+        .where(eq(passwordResetTokens.tokenHash, tokenHash))
+        .for('update');
+      if (!account?.isActive || !account.hashedPassword) return null;
+      if (!link || link.usedAt || link.expiresAt.getTime() <= Date.now()) return null;
+      await this.writePassword(tx, named.userId, hashedPassword);
+      return named.userId;
+    });
+  }
+
+  /**
+   * Replaces the password an account had when its current one was checked, and returns the time
+   * of the change. Null, changing nothing, when it is no longer that one (another change or a
+   * reset came first).
+   */
+  async changePassword(
+    userId: number,
+    checkedHashedPassword: string,
+    hashedPassword: string
+  ): Promise<Date | null> {
+    return this.db.transaction(async (tx: any) => {
+      const [account] = await tx
+        .select({ isActive: users.isActive, hashedPassword: users.hashedPassword })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('no key update');
+      if (!account?.isActive || account.hashedPassword !== checkedHashedPassword) return null;
+      return this.writePassword(tx, userId, hashedPassword);
+    });
+  }
+
+  /**
+   * The new password, the time of the change and the end of the account's reset links. The time
+   * is the version sessions carry, so it is always later than the one stored before, also within
+   * one millisecond or with a clock set back. The caller holds the account's row lock.
+   */
+  private async writePassword(tx: any, userId: number, hashedPassword: string): Promise<Date> {
+    const [{ previous }] = await tx
+      .select({ previous: users.passwordChangedAt })
+      .from(users)
+      .where(eq(users.id, userId));
+    const now = new Date(Math.max(Date.now(), (previous?.getTime() ?? 0) + 1));
+    await tx
+      .update(users)
+      .set({ hashedPassword, passwordChangedAt: now, updatedAt: now })
+      .where(eq(users.id, userId));
+    await tx
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(and(eq(passwordResetTokens.userId, userId), isNull(passwordResetTokens.usedAt)));
+    return now;
+  }
+
   /** The account behind a token's user id, for checks made at request time (issue #124 X0). */
   async getUserAccount(
     userId: number
-  ): Promise<{ id: number; email: string; isActive: boolean } | undefined> {
+  ): Promise<
+    { id: number; email: string; isActive: boolean; passwordChangedAt: Date | null } | undefined
+  > {
     const [account] = await this.db
-      .select({ id: users.id, email: users.email, isActive: users.isActive })
+      .select({
+        id: users.id,
+        email: users.email,
+        isActive: users.isActive,
+        passwordChangedAt: users.passwordChangedAt,
+      })
       .from(users)
       .where(eq(users.id, userId))
       .limit(1);

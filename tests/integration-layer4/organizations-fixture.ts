@@ -83,6 +83,13 @@ const PAGE_YJS_STATES_MIGRATION = readFileSync(
   'utf8'
 );
 
+// 0034 (WP16a) adds users.password_changed_at, which account reads select, and the reset link
+// table.
+const PASSWORD_RESET_MIGRATION = readFileSync(
+  new URL('../../drizzle/0034_add_password_reset.sql', import.meta.url),
+  'utf8'
+);
+
 /**
  * Applies 0022 to a pre-organization test schema and returns the default organization's id.
  * `schema` names the test schema when `pool` does not already use it as its search path.
@@ -124,6 +131,7 @@ export async function addOrganizations(
     await client.query(TEAM_MEMBERS_CAN_EDIT_MIGRATION);
     await client.query(COMMENT_THREADS_MIGRATION);
     await client.query(PAGE_YJS_STATES_MIGRATION);
+    await client.query(PASSWORD_RESET_MIGRATION);
     const { rows } = await client.query(`SELECT id FROM organizations WHERE slug = 'default'`);
     const organizationId = Number(rows[0].id);
     // The trigger names its schema, so inserts through a pool without the search path work too.

@@ -27,7 +27,14 @@ import { BLOCK_ID_MAX } from './comment-threads.js';
 import { verifyActiveAccessToken } from '../auth-tokens.js';
 import { config } from '../config.js';
 import type { Block } from '../../shared/schema.js';
-import { onPageAccessChanged, onPageGrantsChanged, onPageRestored } from './page-access-events.js';
+import {
+  onPageAccessChanged,
+  onPageGrantsChanged,
+  onPageRestored,
+  onSessionsEnded,
+  sessionEndMark,
+  sessionsEndedSince,
+} from './page-access-events.js';
 
 /**
  * Collaboration robustness (Phase 3)
@@ -699,6 +706,16 @@ export class YjsCollaborationManager {
     if (changed) socket.emit('yjs:rights', { canEdit });
   }
 
+  /**
+   * Closes the connections of an account whose sessions ended. The client connects again, which
+   * verifies the session it then has.
+   */
+  closeUserConnections(userId: number): void {
+    for (const socket of Array.from(this.namespace.sockets.values())) {
+      if (Number(socket.data.userId) === userId) socket.conn.close();
+    }
+  }
+
   /** Drops what is kept per socket once it has disconnected. */
   forgetSocket(socket: Socket): void {
     this.joinSeq.delete(socket.id);
@@ -1067,6 +1084,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
   const manager = new YjsCollaborationManager(yjsNamespace, storage, cfg);
   yjsManager = manager;
   // Sessions check page access once at join; check again when a user's access shrinks
+  onSessionsEnded(async (userId) => manager.closeUserConnections(userId));
   onPageAccessChanged((userId) => manager.revalidateUserAccess(userId));
   onPageGrantsChanged((pageId) => manager.revalidatePageAccess(pageId));
   // A page restored from the trash: open documents re-read it and their editors can edit again
@@ -1085,6 +1103,7 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
 
   // The identity is settled before the connection exists, so no event can arrive ahead of it
   yjsNamespace.use(async (socket, next) => {
+    socket.data.sessionMark = sessionEndMark();
     const identity = await getSocketIdentity(socket, cfg, storage);
     socket.data.userId = identity.userId;
     socket.data.userEmail = identity.userEmail;
@@ -1098,6 +1117,12 @@ export function setupYjsCollaboration(io: SocketIOServer, storage: DBStorage) {
     };
 
     const rate = createRateLimiter();
+
+    // The account's sessions may have ended while this one was being checked
+    if (identity.userId && sessionsEndedSince(Number(identity.userId), socket.data.sessionMark)) {
+      socket.conn.close();
+      return;
+    }
 
     if (cfg.requireAuth && !identity.userId) {
       logger.warn('Yjs connection rejected: missing/invalid token', { socketId: socket.id });

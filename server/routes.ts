@@ -127,7 +127,14 @@ import {
   PageCreatorUnavailableError,
   TeamBusyError,
 } from './storage.js';
-import { notifyPageAccessChanged, notifyPageRestored } from './services/page-access-events.js';
+import {
+  notifyPageAccessChanged,
+  notifyPageRestored,
+  notifySessionsEnded,
+} from './services/page-access-events.js';
+import { passwordProblem } from '../shared/password-policy.js';
+import { isOfCurrentPassword } from './auth-tokens.js';
+import { setSessionCookies } from './session-cookies.js';
 import { createUserInDefaultOrganization } from './organizations.js';
 import {
   buildAddressRateLimiter,
@@ -466,14 +473,11 @@ export async function registerRoutes(
       }
 
       // Validate password strength (min 8 chars, at least one letter and one number)
-      if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      const problem = passwordProblem(password);
+      if (problem === 'length') {
         return res.status(400).json({ message: 'Password must be between 8 and 128 characters' });
       }
-      if (
-        !/[a-zA-Z]/.test(password) ||
-        !/[0-9]/.test(password) ||
-        !/[!@#$%^&*(),.?":{}|<>]/.test(password)
-      ) {
+      if (problem === 'classes') {
         return res.status(400).json({
           message:
             'Password must contain at least one letter, one number, and one special character',
@@ -547,42 +551,16 @@ export async function registerRoutes(
         });
       }
 
-      // Issue access token (1 hour) and refresh token (30 days)
-      const role = config.adminEmails.includes(email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: newUser.id, email: newUser.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: newUser.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
+      const { role } = setSessionCookies(res, newUser);
+      res.status(201).json({
+        message: 'User registered successfully',
+        user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
       });
-
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .status(201)
-        .json({
-          message: 'User registered successfully',
-          user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
-        });
     } catch (error: any) {
+      // Not the message or stack: a failed query carries its parameters, the new hash among them
       logger.error('Registration critical error:', {
-        error: error instanceof Error ? error.message : 'Unknown error',
-        code: error.code,
-        stack: error instanceof Error ? error.stack : undefined,
+        name: error instanceof Error ? error.name : 'unknown',
+        code: postgresErrorOf(error)?.code ?? 'none',
       });
       if (error?.name === 'EmailTakenError') {
         return res.status(409).json({ message: 'User with this email already exists' });
@@ -627,46 +605,15 @@ export async function registerRoutes(
         return res.status(403).json({ message: 'Account is deactivated' });
       }
 
-      const role =
-        Array.isArray((config as any).adminEmails) &&
-        (config as any).adminEmails.includes((user.email || '').toLowerCase())
-          ? 'admin'
-          : 'user';
-
-      // Issue access token (1 hour) and refresh token (30 days)
-      const accessToken = jwt.sign({ id: user.id, email: user.email, role }, config.jwtSecret, {
-        expiresIn: '1h',
-      });
-      const refreshToken = jwt.sign({ id: user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
+      const { role } = setSessionCookies(res, user);
 
       if (process.env.E2E_DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production') {
-        logger.debug('[E2E DEBUG] login success:', {
-          id: user.id,
-          email: user.email,
-          role,
-          accessTokenPresent: !!accessToken,
-          refreshTokenPresent: !!refreshToken,
-        });
+        logger.debug('[E2E DEBUG] login success:', { id: user.id, email: user.email, role });
       }
 
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .json({
-          user: { id: user.id, name: user.name, email: user.email, role },
-        });
+      res.json({
+        user: { id: user.id, name: user.name, email: user.email, role },
+      });
     } catch (error) {
       res.status(500).json({ message: 'Server error during login' });
     }
@@ -697,36 +644,20 @@ export async function registerRoutes(
       }
 
       const user = userResult[0];
-      // A deactivated account cannot extend its session
-      if (!user.isActive) {
+      // A deactivated account cannot extend its session, and neither can a token from before the
+      // last password change
+      if (
+        !user.isActive ||
+        !isOfCurrentPassword((payload as { pwd?: unknown }).pwd, user.passwordChangedAt)
+      ) {
         return res.status(401).json({ message: 'Invalid refresh token' });
       }
-      const role = config.adminEmails.includes(user.email.toLowerCase()) ? 'admin' : 'user';
 
-      // Issue new access token (7 days) and refresh token (30 days) - token rotation
-      const newAccessToken = jwt.sign({ id: user.id, email: user.email, role }, config.jwtSecret, {
-        expiresIn: '1h',
+      // Issue new access and refresh tokens (rotation)
+      const { role } = setSessionCookies(res, user);
+      res.json({
+        user: { id: user.id, name: user.name, email: user.email, role },
       });
-      const newRefreshToken = jwt.sign({ id: user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
-
-      res
-        .cookie('accessToken', newAccessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', newRefreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax',
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .json({
-          user: { id: user.id, name: user.name, email: user.email, role },
-        });
     } catch (error) {
       logger.error('Token refresh failed:', {
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -817,31 +748,8 @@ export async function registerRoutes(
       if (req.user?.isActive === false) {
         return res.redirect('/login?error=account_deactivated');
       }
-      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: req.user.id, email: req.user.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .redirect(socialSuccessLocation(req));
+      setSessionCookies(res, req.user); // Lax: the callback is a cross-site redirect back
+      res.redirect(socialSuccessLocation(req));
     });
   }
 
@@ -853,31 +761,8 @@ export async function registerRoutes(
       if (req.user?.isActive === false) {
         return res.redirect('/login?error=account_deactivated');
       }
-      const role = config.adminEmails.includes(req.user.email.toLowerCase()) ? 'admin' : 'user';
-      const accessToken = jwt.sign(
-        { id: req.user.id, email: req.user.email, role },
-        config.jwtSecret,
-        {
-          expiresIn: '1h',
-        }
-      );
-      const refreshToken = jwt.sign({ id: req.user.id, type: 'refresh' }, config.jwtSecret, {
-        expiresIn: '30d',
-      });
-      res
-        .cookie('accessToken', accessToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 60 * 60 * 1000,
-        })
-        .cookie('refreshToken', refreshToken, {
-          httpOnly: true,
-          secure: config.isProduction,
-          sameSite: 'lax', // Lax required: callback arrives via cross-site IdP redirect
-          maxAge: 30 * 24 * 60 * 60 * 1000,
-        })
-        .redirect(socialSuccessLocation(req));
+      setSessionCookies(res, req.user); // Lax: the callback is a cross-site redirect back
+      res.redirect(socialSuccessLocation(req));
     });
   }
 
@@ -6037,14 +5922,11 @@ export async function registerRoutes(
       }
 
       // Validate new password strength
-      if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+      const problem = passwordProblem(newPassword);
+      if (problem === 'length') {
         return res.status(400).json({ error: 'New password must be between 8 and 128 characters' });
       }
-      if (
-        !/[a-zA-Z]/.test(newPassword) ||
-        !/[0-9]/.test(newPassword) ||
-        !/[!@#$%^&*(),.?":{}|<>]/.test(newPassword)
-      ) {
+      if (problem === 'classes') {
         return res.status(400).json({
           error:
             'New password must contain at least one letter, one number, and one special character',
@@ -6065,15 +5947,25 @@ export async function registerRoutes(
       }
 
       const hashedPassword = await bcrypt.hash(newPassword, 12);
-      await db
-        .update(users)
-        .set({ hashedPassword, updatedAt: new Date() })
-        .where(eq(users.id, userId));
+      // Ends every session from before now, and the account's unused reset links
+      const passwordChangedAt = await storage.changePassword(
+        user.id,
+        user.hashedPassword,
+        hashedPassword
+      );
+      if (!passwordChangedAt) {
+        return res.status(401).json({ error: 'Current password is incorrect' });
+      }
 
+      // The person who changed it stays signed in, with the version this change stored; their
+      // connections reconnect with these
+      setSessionCookies(res, { id: user.id, email: user.email, passwordChangedAt });
       res.json({ message: 'Password changed successfully' });
+      await notifySessionsEnded(user.id);
     } catch (error) {
-      logger.error('Error changing password:', { error });
-      res.status(500).json({ error: 'Failed to change password' });
+      // Not the error itself: a failed query carries its parameters, the new hash among them
+      logger.error('Error changing password:', { code: postgresErrorOf(error)?.code ?? 'none' });
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to change password' });
     }
   });
 
