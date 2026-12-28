@@ -128,8 +128,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       discardUnsentEdits();
       await fetchUser();
     } else {
-      // The status lets the login page tell a deactivated account (403) from wrong credentials.
-      throw Object.assign(new Error('Login failed'), { status: response.status });
+      // The status and code let the login page tell SSO-required or deactivated accounts (403) from
+      // wrong credentials.
+      const body = await response.json().catch(() => null);
+      throw Object.assign(new Error(body?.message || 'Login failed'), {
+        status: response.status,
+        code: typeof body?.code === 'string' ? body.code : undefined,
+        loginUrl: typeof body?.loginUrl === 'string' ? body.loginUrl : undefined,
+      });
     }
   };
 

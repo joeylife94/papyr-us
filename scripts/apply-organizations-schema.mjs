@@ -41,6 +41,9 @@
  * - drizzle/0035_add_audit_events.sql (#124 X2): adds organizations.audit_retention_days (default
  *   365) and the append-only audit_events table; its down file refuses while any audit event
  *   exists or any organization has a non-default retention period.
+ * - drizzle/0036_add_oidc_sso.sql (#124 X3): adds organization_domains and
+ *   organization_oidc_configs; its down file refuses while any enabled OIDC config or verified
+ *   domain exists.
  *
  * All add their columns and constraints under the names push expects, so push then has nothing
  * left to change. All are idempotent, so running this on every deploy is safe.
@@ -85,6 +88,7 @@ const MIGRATIONS = [
   '0033_add_page_yjs_states',
   '0034_add_password_reset',
   '0035_add_audit_events',
+  '0036_add_oidc_sso',
 ];
 const sqlPaths = (down ? [...MIGRATIONS].reverse() : MIGRATIONS).map((name) =>
   fileURLToPath(new URL(`../drizzle/${name}${down ? '.down' : ''}.sql`, import.meta.url))

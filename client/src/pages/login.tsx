@@ -19,6 +19,8 @@ export default function LoginPage() {
   // Set by the social sign-in callbacks (?error=account_deactivated) and by a 403 on password
   // sign-in: the account exists but an administrator has turned it off.
   const [isDeactivated, setIsDeactivated] = useState(query.get('error') === 'account_deactivated');
+  const [ssoPrompt, setSsoPrompt] = useState<{ loginUrl: string; message: string } | null>(null);
+  const [ssoChecking, setSsoChecking] = useState(false);
 
   // Set by the social sign-in callbacks when the sign-up policy turned a new account away.
   const refusalText = ((code: string | null) => {
@@ -37,6 +39,19 @@ export default function LoginPage() {
         return '로그인 제공자(Google 또는 GitHub)에서 확인된(verified) 이메일 주소가 필요합니다. 제공자에서 이메일을 확인한 뒤 다시 시도하세요.';
       case 'oauth_state':
         return '로그인 요청을 확인하지 못했습니다. 로그인 버튼부터 다시 시도하세요.';
+      case 'oidc_state':
+        return 'SSO 로그인 요청 상태를 확인하지 못했습니다. SSO 로그인을 다시 시도하세요.';
+      case 'oidc_domain_unverified':
+        return '이 이메일 도메인은 해당 조직의 인증된 도메인에 속하지 않습니다.';
+      case 'oidc_email_unverified':
+        return 'SSO 제공자에서 확인된(verified) 이메일 주소가 필요합니다.';
+      case 'oidc_jit_disabled':
+        return '이 조직에서는 자동 계정 생성(JIT)이 꺼져 있습니다. 조직 관리자에게 문의하세요.';
+      case 'oidc_other_org':
+        return '이 이메일 계정은 이미 다른 조직에 소속되어 있습니다.';
+      case 'oidc_unavailable':
+      case 'oidc_failed':
+        return 'SSO 로그인을 완료하지 못했습니다. 조직 관리자에게 OIDC 설정을 확인해 달라고 요청하세요.';
       case 'organization_busy':
         return '조직이 다른 변경을 처리 중입니다. 잠시 후 다시 시도하세요.';
       default:
@@ -48,9 +63,53 @@ export default function LoginPage() {
     window.location.href = `/api/auth/${provider}`;
   };
 
+  const handleSsoDiscover = async () => {
+    const trimmed = email.trim();
+    if (!trimmed || !trimmed.includes('@')) {
+      toast({
+        title: '이메일 주소 필요',
+        description: '기업 SSO를 확인하려면 회사 이메일 주소를 먼저 입력하세요.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    setSsoChecking(true);
+    setSsoPrompt(null);
+    try {
+      const res = await fetch('/api/auth/sso/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: trimmed }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ssoAvailable && typeof data.loginUrl === 'string') {
+        const target = new URL(data.loginUrl, window.location.origin);
+        target.searchParams.set('login_hint', trimmed);
+        if (redirectTo && redirectTo !== '/') {
+          target.searchParams.set('redirect', redirectTo);
+        }
+        window.location.href = `${target.pathname}${target.search}`;
+        return;
+      }
+      toast({
+        title: 'SSO 미설정 도메인',
+        description: '입력한 이메일 도메인에 활성화된 기업 SSO가 없습니다.',
+      });
+    } catch {
+      toast({
+        title: 'SSO 확인 실패',
+        description: '잠시 후 다시 시도해 주세요.',
+        variant: 'destructive',
+      });
+    } finally {
+      setSsoChecking(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsDeactivated(false);
+    setSsoPrompt(null);
     try {
       await login(email, password);
       navigate(redirectTo);
@@ -60,7 +119,15 @@ export default function LoginPage() {
       });
     } catch (error) {
       console.error('Failed to login:', error);
-      if ((error as { status?: number })?.status === 403) {
+      const err = error as { status?: number; code?: string; loginUrl?: string };
+      if (err?.status === 403 && err?.code === 'sso_required' && err?.loginUrl) {
+        setSsoPrompt({
+          loginUrl: err.loginUrl,
+          message: '소속 조직은 기업 SSO(OIDC) 로그인만 허용합니다. 아래 버튼으로 로그인하세요.',
+        });
+        return;
+      }
+      if (err?.status === 403) {
         setIsDeactivated(true);
         return;
       }
@@ -85,6 +152,26 @@ export default function LoginPage() {
           >
             This account has been deactivated. Contact an administrator to restore access.
           </p>
+        )}
+
+        {ssoPrompt && (
+          <div
+            role="alert"
+            data-testid="login-sso-required"
+            className="space-y-3 rounded-md border border-border bg-muted/40 p-3 text-sm"
+          >
+            <p className="text-foreground">{ssoPrompt.message}</p>
+            <Button
+              type="button"
+              className="w-full"
+              onClick={() => {
+                window.location.href = ssoPrompt.loginUrl;
+              }}
+              data-testid="login-sso-required-button"
+            >
+              SSO로 로그인
+            </Button>
+          </div>
         )}
 
         {refusalText && (
@@ -145,6 +232,16 @@ export default function LoginPage() {
           </div>
           <Button type="submit" className="w-full">
             Login with Email
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full"
+            disabled={ssoChecking}
+            onClick={() => void handleSsoDiscover()}
+            data-testid="login-sso-discover"
+          >
+            {ssoChecking ? 'SSO 확인 중…' : '기업 SSO로 로그인'}
           </Button>
         </form>
 

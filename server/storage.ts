@@ -92,6 +92,10 @@ import {
   type AuditEvent,
   type AuditEventType,
   type AuditTargetType,
+  organizationDomains,
+  type OrganizationDomain,
+  organizationOidcConfigs,
+  type OrganizationOidcConfig,
   pageFavorites,
   type PageFavorite,
   activityFeed,
@@ -6966,6 +6970,514 @@ export class DBStorage {
       RETURNING ae.id
     `);
     return result.rows.length;
+  }
+
+  // ==================== OIDC SSO & Verified Domains (issue #124 X3) ====================
+
+  async getOrganizationOidcConfig(organizationId: number): Promise<OrganizationOidcConfig | null> {
+    const [row] = await this.db
+      .select()
+      .from(organizationOidcConfigs)
+      .where(eq(organizationOidcConfigs.organizationId, organizationId))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async listOrganizationDomains(organizationId: number): Promise<OrganizationDomain[]> {
+    return this.db
+      .select()
+      .from(organizationDomains)
+      .where(eq(organizationDomains.organizationId, organizationId))
+      .orderBy(desc(organizationDomains.createdAt), desc(organizationDomains.id));
+  }
+
+  async addOrganizationDomain(
+    organizationId: number,
+    actorUserId: number,
+    domain: string,
+    verificationToken: string
+  ): Promise<OrganizationMutationResult<OrganizationDomain>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      if (!isOrganizationManager(membership.role)) return ORG_MANAGER_REQUIRED;
+
+      try {
+        const [created] = await tx
+          .insert(organizationDomains)
+          .values({
+            organizationId,
+            domain,
+            verificationToken,
+            createdByUserId: actorUserId,
+          })
+          .returning();
+        return { ok: true as const, value: created };
+      } catch (error) {
+        if (postgresErrorOf(error)?.code === '23505') {
+          return {
+            ok: false as const,
+            status: 409,
+            body: { code: 'domain_taken', message: 'This domain is already registered' },
+          };
+        }
+        throw error;
+      }
+    });
+  }
+
+  async getOrganizationDomain(
+    organizationId: number,
+    domainId: number
+  ): Promise<OrganizationDomain | null> {
+    const [row] = await this.db
+      .select()
+      .from(organizationDomains)
+      .where(
+        and(
+          eq(organizationDomains.id, domainId),
+          eq(organizationDomains.organizationId, organizationId)
+        )
+      )
+      .limit(1);
+    return row ?? null;
+  }
+
+  async markOrganizationDomainVerified(
+    organizationId: number,
+    actorUserId: number,
+    domainId: number
+  ): Promise<OrganizationMutationResult<OrganizationDomain>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      if (!isOrganizationManager(membership.role)) return ORG_MANAGER_REQUIRED;
+
+      const [updated] = await tx
+        .update(organizationDomains)
+        .set({ verifiedAt: new Date() })
+        .where(
+          and(
+            eq(organizationDomains.id, domainId),
+            eq(organizationDomains.organizationId, organizationId)
+          )
+        )
+        .returning();
+      if (!updated) {
+        return { ok: false as const, status: 404, body: { message: 'Domain not found' } };
+      }
+      return { ok: true as const, value: updated };
+    });
+  }
+
+  async deleteOrganizationDomain(
+    organizationId: number,
+    actorUserId: number,
+    domainId: number
+  ): Promise<OrganizationMutationResult<{ id: number; domain: string }>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      if (!isOrganizationManager(membership.role)) return ORG_MANAGER_REQUIRED;
+
+      const [existing] = await tx
+        .select()
+        .from(organizationDomains)
+        .where(
+          and(
+            eq(organizationDomains.id, domainId),
+            eq(organizationDomains.organizationId, organizationId)
+          )
+        )
+        .limit(1);
+      if (!existing) {
+        return { ok: false as const, status: 404, body: { message: 'Domain not found' } };
+      }
+
+      if (existing.verifiedAt !== null) {
+        const [oidc] = await tx
+          .select()
+          .from(organizationOidcConfigs)
+          .where(eq(organizationOidcConfigs.organizationId, organizationId))
+          .limit(1);
+        if (oidc?.enabled && oidc.ssoRequired) {
+          const verified = await tx
+            .select({ id: organizationDomains.id })
+            .from(organizationDomains)
+            .where(
+              and(
+                eq(organizationDomains.organizationId, organizationId),
+                isNotNull(organizationDomains.verifiedAt)
+              )
+            );
+          if (verified.length <= 1) {
+            return {
+              ok: false as const,
+              status: 409,
+              body: {
+                code: 'last_verified_domain_sso_required',
+                message: 'Disable SSO required before removing the last verified domain',
+              },
+            };
+          }
+        }
+      }
+
+      await tx
+        .delete(organizationDomains)
+        .where(
+          and(
+            eq(organizationDomains.id, domainId),
+            eq(organizationDomains.organizationId, organizationId)
+          )
+        );
+      return { ok: true as const, value: { id: existing.id, domain: existing.domain } };
+    });
+  }
+
+  async upsertOrganizationOidcConfig(
+    organizationId: number,
+    actorUserId: number,
+    input: {
+      enabled: boolean;
+      ssoRequired: boolean;
+      jitProvisioning: boolean;
+      issuerUrl: string;
+      clientId: string;
+      clientSecretEncrypted?: string;
+      scopes: string;
+    }
+  ): Promise<OrganizationMutationResult<OrganizationOidcConfig>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      if (!isOrganizationManager(membership.role)) return ORG_MANAGER_REQUIRED;
+
+      if (input.ssoRequired && !input.enabled) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: 'sso_must_be_enabled',
+            message: 'OIDC SSO must be enabled before requiring SSO',
+          },
+        };
+      }
+
+      if (input.ssoRequired) {
+        const verified = await tx
+          .select({ id: organizationDomains.id })
+          .from(organizationDomains)
+          .where(
+            and(
+              eq(organizationDomains.organizationId, organizationId),
+              isNotNull(organizationDomains.verifiedAt)
+            )
+          )
+          .limit(1);
+        if (verified.length === 0) {
+          return {
+            ok: false as const,
+            status: 400,
+            body: {
+              code: 'verified_domain_required',
+              message: 'Verify at least one organization domain before requiring SSO',
+            },
+          };
+        }
+      }
+
+      const [existing] = await tx
+        .select()
+        .from(organizationOidcConfigs)
+        .where(eq(organizationOidcConfigs.organizationId, organizationId))
+        .limit(1);
+
+      const secret = input.clientSecretEncrypted ?? existing?.clientSecretEncrypted;
+      if (!secret) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: { message: 'Client secret is required when configuring OIDC SSO' },
+        };
+      }
+
+      const now = new Date();
+      if (existing) {
+        const [updated] = await tx
+          .update(organizationOidcConfigs)
+          .set({
+            enabled: input.enabled,
+            ssoRequired: input.ssoRequired,
+            jitProvisioning: input.jitProvisioning,
+            issuerUrl: input.issuerUrl,
+            clientId: input.clientId,
+            clientSecretEncrypted: secret,
+            scopes: input.scopes,
+            updatedAt: now,
+          })
+          .where(eq(organizationOidcConfigs.organizationId, organizationId))
+          .returning();
+        return { ok: true as const, value: updated };
+      }
+
+      const [created] = await tx
+        .insert(organizationOidcConfigs)
+        .values({
+          organizationId,
+          enabled: input.enabled,
+          ssoRequired: input.ssoRequired,
+          jitProvisioning: input.jitProvisioning,
+          issuerUrl: input.issuerUrl,
+          clientId: input.clientId,
+          clientSecretEncrypted: secret,
+          scopes: input.scopes,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      return { ok: true as const, value: created };
+    });
+  }
+
+  async deleteOrganizationOidcConfig(
+    organizationId: number,
+    actorUserId: number
+  ): Promise<OrganizationMutationResult<{ deleted: boolean }>> {
+    return this.withOrganizationLocks([organizationId], async (tx) => {
+      const membership = await this.getOrganizationMembership(actorUserId, tx);
+      if (!membership || membership.organizationId !== organizationId) return ORG_NO_ORGANIZATION;
+      if (!isOrganizationManager(membership.role)) return ORG_MANAGER_REQUIRED;
+
+      const deleted = await tx
+        .delete(organizationOidcConfigs)
+        .where(eq(organizationOidcConfigs.organizationId, organizationId))
+        .returning({ id: organizationOidcConfigs.id });
+      return { ok: true as const, value: { deleted: deleted.length > 0 } };
+    });
+  }
+
+  async discoverOrganizationSsoByDomain(domain: string): Promise<{
+    organizationId: number;
+    organizationSlug: string;
+    organizationName: string;
+    ssoRequired: boolean;
+  } | null> {
+    const rows = await this.db
+      .select({
+        organizationId: organizations.id,
+        organizationSlug: organizations.slug,
+        organizationName: organizations.name,
+        ssoRequired: organizationOidcConfigs.ssoRequired,
+      })
+      .from(organizationDomains)
+      .innerJoin(organizations, eq(organizations.id, organizationDomains.organizationId))
+      .innerJoin(
+        organizationOidcConfigs,
+        eq(organizationOidcConfigs.organizationId, organizations.id)
+      )
+      .where(
+        and(
+          eq(organizationDomains.domain, domain),
+          isNotNull(organizationDomains.verifiedAt),
+          eq(organizations.isActive, true),
+          eq(organizationOidcConfigs.enabled, true)
+        )
+      )
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  async getOrganizationOidcBySlug(slug: string): Promise<{
+    organization: Organization;
+    config: OrganizationOidcConfig;
+    verifiedDomains: string[];
+  } | null> {
+    const [org] = await this.db
+      .select()
+      .from(organizations)
+      .where(and(eq(organizations.slug, slug), eq(organizations.isActive, true)))
+      .limit(1);
+    if (!org) return null;
+
+    const [cfg] = await this.db
+      .select()
+      .from(organizationOidcConfigs)
+      .where(
+        and(
+          eq(organizationOidcConfigs.organizationId, org.id),
+          eq(organizationOidcConfigs.enabled, true)
+        )
+      )
+      .limit(1);
+    if (!cfg) return null;
+
+    const domainRows = await this.db
+      .select({ domain: organizationDomains.domain })
+      .from(organizationDomains)
+      .where(
+        and(
+          eq(organizationDomains.organizationId, org.id),
+          isNotNull(organizationDomains.verifiedAt)
+        )
+      );
+
+    return {
+      organization: org,
+      config: cfg,
+      verifiedDomains: domainRows.map((r: { domain: string }) => r.domain),
+    };
+  }
+
+  /**
+   * Returns SSO-required enforcement policy for a user if their active organization requires SSO
+   * and has an enabled OIDC provider plus at least one verified domain.
+   */
+  async getPasswordLoginSsoPolicyForUser(userId: number): Promise<{
+    ssoRequired: true;
+    organizationId: number;
+    organizationSlug: string;
+  } | null> {
+    const rows = await this.db
+      .select({
+        organizationId: organizations.id,
+        organizationSlug: organizations.slug,
+      })
+      .from(organizationMembers)
+      .innerJoin(organizations, eq(organizations.id, organizationMembers.organizationId))
+      .innerJoin(
+        organizationOidcConfigs,
+        eq(organizationOidcConfigs.organizationId, organizations.id)
+      )
+      .where(
+        and(
+          eq(organizationMembers.userId, userId),
+          eq(organizations.isActive, true),
+          eq(organizationOidcConfigs.enabled, true),
+          eq(organizationOidcConfigs.ssoRequired, true)
+        )
+      )
+      .limit(1);
+    const match = rows[0];
+    if (!match) return null;
+
+    const verified = await this.db
+      .select({ id: organizationDomains.id })
+      .from(organizationDomains)
+      .where(
+        and(
+          eq(organizationDomains.organizationId, match.organizationId),
+          isNotNull(organizationDomains.verifiedAt)
+        )
+      )
+      .limit(1);
+    if (verified.length === 0) return null;
+
+    return {
+      ssoRequired: true,
+      organizationId: match.organizationId,
+      organizationSlug: match.organizationSlug,
+    };
+  }
+
+  /**
+   * Resolve an existing organization member or JIT-provision a new member on OIDC callback.
+   * Enforces organization isolation and active-account status under the organization lock.
+   */
+  async resolveOrProvisionOidcUser(input: {
+    organizationId: number;
+    jitProvisioning: boolean;
+    sub: string;
+    email: string;
+    name: string;
+  }): Promise<
+    | {
+        kind: 'authenticated';
+        user: { id: number; name: string; email: string; passwordChangedAt: Date | null };
+        provisioned: boolean;
+      }
+    | { kind: 'account_inactive' }
+    | { kind: 'other_organization' }
+    | { kind: 'jit_disabled' }
+  > {
+    return this.withOrganizationLocks([input.organizationId], async (tx) => {
+      const normalizedEmail = input.email.trim().toLowerCase();
+      const existingUsers = await tx
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+        .limit(1);
+
+      const existingUser = existingUsers[0];
+      if (existingUser) {
+        if (!existingUser.isActive) return { kind: 'account_inactive' as const };
+        const membership = await this.getOrganizationMembership(existingUser.id, tx);
+        if (membership) {
+          if (membership.organizationId !== input.organizationId) {
+            return { kind: 'other_organization' as const };
+          }
+          return {
+            kind: 'authenticated' as const,
+            user: {
+              id: existingUser.id,
+              name: existingUser.name,
+              email: existingUser.email,
+              passwordChangedAt: existingUser.passwordChangedAt ?? null,
+            },
+            provisioned: false,
+          };
+        }
+        if (!input.jitProvisioning) return { kind: 'jit_disabled' as const };
+        await tx.insert(organizationMembers).values({
+          organizationId: input.organizationId,
+          userId: existingUser.id,
+          role: 'member',
+          aiAllowed: false,
+        });
+        return {
+          kind: 'authenticated' as const,
+          user: {
+            id: existingUser.id,
+            name: existingUser.name,
+            email: existingUser.email,
+            passwordChangedAt: existingUser.passwordChangedAt ?? null,
+          },
+          provisioned: true,
+        };
+      }
+
+      if (!input.jitProvisioning) return { kind: 'jit_disabled' as const };
+
+      const [createdUser] = await tx
+        .insert(users)
+        .values({
+          name: input.name,
+          email: normalizedEmail,
+          hashedPassword: null,
+          provider: 'oidc',
+          providerId: input.sub,
+          isActive: true,
+        })
+        .returning();
+
+      await tx.insert(organizationMembers).values({
+        organizationId: input.organizationId,
+        userId: createdUser.id,
+        role: 'member',
+        aiAllowed: false,
+      });
+
+      return {
+        kind: 'authenticated' as const,
+        user: {
+          id: createdUser.id,
+          name: createdUser.name,
+          email: createdUser.email,
+          passwordChangedAt: createdUser.passwordChangedAt ?? null,
+        },
+        provisioned: true,
+      };
+    });
   }
 }
 

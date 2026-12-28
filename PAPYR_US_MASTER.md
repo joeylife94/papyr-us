@@ -1136,3 +1136,24 @@ Implements Issue #124 Phase X2 (append-only organization-scoped audit trail, exp
 ### Not Verified Locally
 
 - Layer 4 PostgreSQL suite, Layer 5/6 browser E2E, and Firebat deployment gate run in GitHub Actions CI on the pull request.
+
+## 30. Enterprise X3 — OIDC Single Sign-On & Domain Verification (2026-12-29)
+
+### Changed
+
+Implements Issue #124 Phase X3 (per-organization OIDC configuration, DNS TXT domain verification, email-domain login discovery, PKCE + state + nonce + JWKS verification via `jose`, JIT provisioning, and "SSO required" password-login enforcement):
+
+| Area       | What exists now                                                                                                                                                                                                                                                                            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Schema     | `organization_domains` (globally unique lowercase domain, DNS TXT `papyrus-verify=<token>`, `verified_at`) and `organization_oidc_configs` (`enabled`, `sso_required`, `jit_provisioning`, `issuer_url`, `client_id`, `client_secret_encrypted`, `scopes`); migration `0036_add_oidc_sso.sql` (idempotent; down refuses while any enabled OIDC config or verified domain exists) |
+| Service    | `server/services/oidc-sso.ts`: AES-256-GCM encryption at rest for client secrets and sealed 10-minute httpOnly `oidc_txn` cookies; DNS TXT verification; strict `jose` JWKS verification (asymmetric algorithms only, `iss`, `aud` + `azp`, `exp`, `nbf`, constant-time `nonce`, `email_verified === true`, verified domain membership) |
+| Admin API  | `GET/PUT/DELETE /api/organization/sso` and `POST/DELETE /api/organization/domains`, `POST /api/organization/domains/:id/verify` behind `authMiddleware` + `requireOrganizationRole(['owner', 'admin'])`; client secrets never leave the server; `ssoRequired` requires `enabled` + ≥1 verified domain; removing the last verified domain while `ssoRequired` is refused (409) |
+| Login Flow | `POST /api/auth/sso/discover` routes by verified email domain; `GET /api/auth/oidc/:slug/start` initiates PKCE S256 + state + nonce flow; `GET /api/auth/oidc/:slug/callback` validates and JIT-provisions or reuses org members; `POST /api/auth/login` refuses password login with `403 sso_required` when the user's organization enforces SSO |
+| Audit      | Records `organization.sso.updated`, `organization.domain.added/verified/removed`, `auth.sso.succeeded`, `auth.sso.failed`, and `auth.login.failed` (`reason: 'sso_required'`) through the X2 audit service                                                                              |
+| UI         | Organization page adds an `SSO` tab (`SsoTab`: verified domain management + OIDC provider form); Login page adds email-domain `기업 SSO로 로그인` discovery and `sso_required` prompt                                                                                                     |
+
+### Actually Executed
+
+- `node scripts/verify-contributor.mjs` (`eslint --max-warnings=0`, `tsc --noEmit`, `secretlint`, unit, domain, contract, smoke, production build) — **PASS**;
+- `server/tests/oidc-sso-routes.test.ts` (real RS256 mock OIDC IdP over HTTP testing discovery, PKCE/state/nonce/issuer/audience/azp/expiry/email_verified/domain checks, JIT, password-login `sso_required` refusal, and admin RBAC/DNS TXT) and full `server/tests` suite — **PASS**;
+- Layer 4 real-PostgreSQL test added in `tests/integration-layer4/oidc-sso.test.ts` (migration 0036 up/down, domain uniqueness, SSO-required preconditions, discovery, JIT/cross-org isolation) — verified by CI on the pull request.
