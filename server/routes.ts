@@ -602,6 +602,30 @@ export async function registerRoutes(
       }
 
       const user = userResult[0];
+      // Enforce "SSO required" before password verification so password login is refused cleanly
+      // whenever the account's active organization enforces OIDC SSO.
+      if (typeof storage.getPasswordLoginSsoPolicyForUser === 'function') {
+        const ssoPolicy = await storage.getPasswordLoginSsoPolicyForUser(user.id);
+        if (ssoPolicy?.ssoRequired) {
+          await recordAuditEvent(storage, {
+            organizationId: ssoPolicy.organizationId,
+            actorUserId: user.id,
+            actorEmail: user.email,
+            eventType: 'auth.login.failed',
+            targetType: 'session',
+            targetId: user.id,
+            ...requestAuditContext(req),
+            metadata: { reason: 'sso_required' },
+          });
+          return res.status(403).json({
+            code: 'sso_required',
+            message: 'Your organization requires Single Sign-On (SSO). Sign in with your SSO provider.',
+            organizationSlug: ssoPolicy.organizationSlug,
+            loginUrl: `/api/auth/oidc/${encodeURIComponent(ssoPolicy.organizationSlug)}/start`,
+          });
+        }
+      }
+
       if (!user.hashedPassword) {
         return res.status(401).json({ message: 'Invalid credentials' });
       }

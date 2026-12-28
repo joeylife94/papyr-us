@@ -911,9 +911,15 @@ export const auditEventTypes = [
   'auth.logout',
   'auth.password.changed',
   'auth.password.reset',
+  'auth.sso.succeeded',
+  'auth.sso.failed',
   'organization.created',
   'organization.owner.promoted',
   'organization.settings.updated',
+  'organization.sso.updated',
+  'organization.domain.added',
+  'organization.domain.verified',
+  'organization.domain.removed',
   'organization.member.role_changed',
   'organization.member.ai_access_changed',
   'organization.member.removed',
@@ -944,6 +950,8 @@ export const auditTargetTypes = [
   'permission',
   'public_link',
   'session',
+  'sso_config',
+  'domain',
 ] as const;
 export type AuditTargetType = (typeof auditTargetTypes)[number];
 
@@ -985,6 +993,49 @@ export const auditEvents = pgTable(
 
 export type AuditEvent = typeof auditEvents.$inferSelect;
 export type InsertAuditEvent = typeof auditEvents.$inferInsert;
+
+// Verified email domains per organization (issue #124 X3, drizzle/0036_add_oidc_sso.sql).
+export const organizationDomains = pgTable(
+  'organization_domains',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    domain: text('domain').notNull().unique(),
+    verificationToken: text('verification_token').notNull(),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => ({
+    orgIdx: index('organization_domains_org_idx').on(table.organizationId),
+  })
+);
+
+export type OrganizationDomain = typeof organizationDomains.$inferSelect;
+
+// Per-organization OIDC configuration (issue #124 X3, drizzle/0036_add_oidc_sso.sql).
+export const organizationOidcConfigs = pgTable('organization_oidc_configs', {
+  id: serial('id').primaryKey(),
+  organizationId: integer('organization_id')
+    .notNull()
+    .unique()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  enabled: boolean('enabled').notNull().default(false),
+  ssoRequired: boolean('sso_required').notNull().default(false),
+  jitProvisioning: boolean('jit_provisioning').notNull().default(true),
+  issuerUrl: text('issuer_url').notNull(),
+  clientId: text('client_id').notNull(),
+  clientSecretEncrypted: text('client_secret_encrypted').notNull(),
+  scopes: text('scopes').notNull().default('openid email profile'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export type OrganizationOidcConfig = typeof organizationOidcConfigs.$inferSelect;
 
 // Saved Views schema for customizable data views (table, kanban, calendar)
 export const savedViews = pgTable('saved_views', {

@@ -96,6 +96,12 @@ const AUDIT_EVENTS_MIGRATION = readFileSync(
   'utf8'
 );
 
+// 0036 (#124 X3) adds organization_domains and organization_oidc_configs.
+const OIDC_SSO_MIGRATION = readFileSync(
+  new URL('../../drizzle/0036_add_oidc_sso.sql', import.meta.url),
+  'utf8'
+);
+
 /**
  * Applies 0022 to a pre-organization test schema and returns the default organization's id.
  * `schema` names the test schema when `pool` does not already use it as its search path.
@@ -139,6 +145,7 @@ export async function addOrganizations(
     await client.query(PAGE_YJS_STATES_MIGRATION);
     await client.query(PASSWORD_RESET_MIGRATION);
     await client.query(AUDIT_EVENTS_MIGRATION);
+    await client.query(OIDC_SSO_MIGRATION);
     const { rows } = await client.query(`SELECT id FROM organizations WHERE slug = 'default'`);
     const organizationId = Number(rows[0].id);
     // The trigger names its schema, so inserts through a pool without the search path work too.
