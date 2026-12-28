@@ -28,6 +28,7 @@ import {
 } from './organization-invitations.js';
 import { OrganizationBusyError, type DBStorage } from './storage.js';
 import { isEmailConfigured, sendEmail } from './services/email.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 import logger from './services/logger.js';
 
 const INTENT_COOKIE_MAX_AGE_MS = 10 * 60 * 1000;
@@ -239,6 +240,16 @@ export function registerOrganizationInvitationRoutes(app: Express, storage: DBSt
             })
           : 'not_requested';
         // The token is in this response and nowhere else, once: the inviter copies the link.
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.invitation.created',
+          targetType: 'invitation',
+          targetId: invitation.id,
+          ...requestAuditContext(req),
+          metadata: { role: invitation.role, hasEmail: Boolean(invitation.email) },
+        });
         res.set('Cache-Control', 'no-store');
         return res.status(201).json({ invitation, token, delivery });
       } catch (error) {
@@ -265,6 +276,15 @@ export function registerOrganizationInvitationRoutes(app: Express, storage: DBSt
           invitationId
         );
         if (!result.ok) return res.status(result.status).json(result.body);
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.invitation.revoked',
+          targetType: 'invitation',
+          targetId: invitationId,
+          ...requestAuditContext(req),
+        });
         return res.json({ revoked: true, id: result.value.id });
       } catch (error) {
         if (error instanceof OrganizationBusyError) return busy(res);
@@ -304,6 +324,16 @@ export function registerOrganizationInvitationRoutes(app: Express, storage: DBSt
         );
         switch (result.kind) {
           case 'joined':
+            await recordAuditEvent(storage, {
+              organizationId: result.organizationId,
+              actorUserId: Number(req.user!.id),
+              actorEmail: req.user?.email ?? null,
+              eventType: 'organization.invitation.accepted',
+              targetType: 'organization',
+              targetId: result.organizationId,
+              ...requestAuditContext(req),
+              metadata: { role: result.role },
+            });
             return res.json({
               status: 'joined',
               organization: { id: result.organizationId, name: result.organizationName },

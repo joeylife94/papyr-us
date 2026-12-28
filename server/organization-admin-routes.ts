@@ -12,6 +12,7 @@ import { buildRateLimiter, requireAdmin, type AuthRequest } from './middleware.j
 import { postgresErrorOf } from './db-errors.js';
 import { OrganizationBusyError, type DBStorage } from './storage.js';
 import { notifyPageAccessChanged } from './services/page-access-events.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 import logger from './services/logger.js';
 
 const createOrganizationSchema = z
@@ -87,6 +88,16 @@ export function registerOrganizationAdminRoutes(app: Express, storage: DBStorage
       // Open realtime sessions of the new owner re-check their page access now.
       await notifyPageAccessChanged(result.owner.userId);
       const { organization } = result;
+      await recordAuditEvent(storage, {
+        organizationId: organization.id,
+        actorUserId: req.user?.id ? Number(req.user.id) : null,
+        actorEmail: req.user?.email ?? null,
+        eventType: 'organization.created',
+        targetType: 'organization',
+        targetId: organization.id,
+        ...requestAuditContext(req),
+        metadata: { slug: organization.slug, ownerUserId: result.owner.userId },
+      });
       return res.status(201).json({
         organization: {
           id: organization.id,
@@ -142,6 +153,16 @@ export function registerOrganizationAdminRoutes(app: Express, storage: DBStorage
             message: 'The organization already has an owner',
           });
         }
+        await recordAuditEvent(storage, {
+          organizationId,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.owner.promoted',
+          targetType: 'user',
+          targetId: result.userId,
+          ...requestAuditContext(req),
+          metadata: { role: 'owner' },
+        });
         return res.json({ userId: result.userId, email: result.email, role: 'owner' });
       } catch (error) {
         return failed(res, 'Failed to set organization owner', error);

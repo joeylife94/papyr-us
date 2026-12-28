@@ -1111,3 +1111,28 @@ Linux container, local PostgreSQL 16, the container's Chromium (client rebuilt b
 - `client/index.html` loads a third-party development script on every page; the production content policy blocks it. It should be removed.
 - `scripts/apply-organizations-schema.mjs` checks only the host name written in the connection string, not a host given in its query.
 - Not built: email verification, MFA, a list of sessions, in-app resets by an admin.
+
+## 29. Enterprise X2 — Audit Trail (2026-12-29)
+
+### Changed
+
+Implements Issue #124 Phase X2 (append-only organization-scoped audit trail, export, retention setting and purge job, and Prometheus write-failure metrics):
+
+| Area      | What exists now                                                                                                                                                                                                                                                                |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Schema    | `audit_events` (append-only, scoped to `organization_id`, FK to `organizations` cascade and `users` set null; indexes on `(organization_id, created_at, id)`, `(organization_id, event_type, created_at)`, `(organization_id, actor_user_id, created_at)`) + `organizations.audit_retention_days` (default `365`, owner decision #5); migration `0035_add_audit_events.sql` (idempotent; down refuses while any audit event or custom retention exists) |
+| Service   | `server/services/audit-events.ts`: single `recordAuditEvent` writer, metadata secret-key sanitizer, IP/user-agent extractor, RFC 4180 CSV serializer with formula-injection neutralization, and periodic retention scheduler (`startAuditRetentionScheduler`)                        |
+| Metrics   | `server/services/metrics.ts`: exports `papyrus_audit_events_written_total{event_type}`, `papyrus_audit_write_failures_total{event_type}`, and `papyrus_audit_retention_purged_total`; failed writes never throw or block user requests                                         |
+| Boundaries| Wired across auth (`register`, `login.succeeded`, `login.failed`, `logout`, `password.changed`, `password.reset`), organizations (`created`, `owner.promoted`, `settings.updated`, `member.role_changed`, `member.ai_access_changed`, `member.removed`, invitations `created`/`revoked`/`accepted`), team memberships (`added`, `role_changed`, `removed`), page permissions/public links (`granted`, `revoked`, `created`, `revoked`), and page lifecycle (`created`, `updated`, `deleted`, `restored`, `moved`) |
+| Routes    | `GET /api/organization/audit-events` and `GET /api/organization/audit-events/export?format=csv\|json` behind `authMiddleware` + `requireOrganizationRole(['owner', 'admin'])`; rejects `organizationId` query overrides (400); no update/delete endpoints exist; `PATCH /api/organization` supports `auditRetentionDays` (`7..3650`) |
+| UI        | Organization page gains an `감사 로그` tab (`AuditTab`: filter by event type, search, date range, cursor pagination, CSV/JSON export) and `SettingsTab` adds the retention-days form                                                                                          |
+
+### Actually Executed
+
+- `node scripts/verify-contributor.mjs` (`eslint --max-warnings=0`, `tsc --noEmit`, `secretlint`, unit, domain, contract, smoke, production build) — **PASS**;
+- `server/tests/audit-events-service.test.ts` (6), `server/tests/audit-routes.test.ts` (11), `server/tests/audit-routes-core.test.ts` (3), and full `server/tests` suite — **PASS**;
+- Layer 4 real-PostgreSQL migration, cross-organization isolation, and per-organization retention purge test added in `tests/integration-layer4/audit-events.test.ts` (verified by CI against PostgreSQL 16).
+
+### Not Verified Locally
+
+- Layer 4 PostgreSQL suite, Layer 5/6 browser E2E, and Firebat deployment gate run in GitHub Actions CI on the pull request.

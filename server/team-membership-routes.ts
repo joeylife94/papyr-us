@@ -13,6 +13,7 @@ import { teamRoles } from '../shared/schema.js';
 import { authMiddleware, buildAccountRateLimiter, type AuthRequest } from './middleware.js';
 import { TeamBusyError, type DBStorage } from './storage.js';
 import { notifyPageAccessChanged } from './services/page-access-events.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 import { TEAM_CANDIDATE_MAX_QUERY_LENGTH } from '../shared/team-members.js';
 import { parseTeamIdParam } from './team-ids.js';
 
@@ -100,7 +101,21 @@ export function registerTeamMembershipRoutes(app: Express, storage: DBStorage) {
       const result = await storage.admitTeamMember(teamId, actorUserId, email);
       if (!result.ok) return res.status(result.status).json(result.body);
       // A new membership changes what the account can reach: its open sessions re-check now
-      if (result.value.created) await notifyPageAccessChanged(result.value.membership.userId);
+      if (result.value.created) {
+        await notifyPageAccessChanged(result.value.membership.userId);
+        await recordAuditEvent(storage, {
+          actorUserId,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'team.member.added',
+          targetType: 'team',
+          targetId: teamId,
+          ...requestAuditContext(req),
+          metadata: {
+            memberUserId: result.value.membership.userId,
+            role: result.value.membership.role,
+          },
+        });
+      }
       return res.status(result.value.created ? 201 : 200).json(result.value.membership);
     } catch (error) {
       return failure(res, error);
@@ -131,6 +146,15 @@ export function registerTeamMembershipRoutes(app: Express, storage: DBStorage) {
         const { demoted, ...membership } = result.value;
         // Open realtime sessions on the team's pages lose access now, not at the next reconnect
         if (demoted) await notifyPageAccessChanged(targetUserId);
+        await recordAuditEvent(storage, {
+          actorUserId,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'team.member.role_changed',
+          targetType: 'team',
+          targetId: teamId,
+          ...requestAuditContext(req),
+          metadata: { memberUserId: targetUserId, role: parsed.data.role },
+        });
         return res.json(membership);
       } catch (error) {
         return failure(res, error);
@@ -149,6 +173,15 @@ export function registerTeamMembershipRoutes(app: Express, storage: DBStorage) {
       if (!result.ok) return res.status(result.status).json(result.body);
       // Open realtime sessions on the team's pages lose access now, not at the next reconnect
       await notifyPageAccessChanged(actorUserId);
+      await recordAuditEvent(storage, {
+        actorUserId,
+        actorEmail: req.user?.email ?? null,
+        eventType: 'team.member.removed',
+        targetType: 'team',
+        targetId: teamId,
+        ...requestAuditContext(req),
+        metadata: { memberUserId: actorUserId, leaving: true },
+      });
       return res.status(204).send();
     } catch (error) {
       return failure(res, error);
@@ -170,6 +203,15 @@ export function registerTeamMembershipRoutes(app: Express, storage: DBStorage) {
         if (!result.ok) return res.status(result.status).json(result.body);
         // Open realtime sessions on the team's pages lose access now, not at the next reconnect
         await notifyPageAccessChanged(targetUserId);
+        await recordAuditEvent(storage, {
+          actorUserId,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'team.member.removed',
+          targetType: 'team',
+          targetId: teamId,
+          ...requestAuditContext(req),
+          metadata: { memberUserId: targetUserId, leaving: false },
+        });
         return res.status(204).send();
       } catch (error) {
         return failure(res, error);

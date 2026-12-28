@@ -120,6 +120,7 @@ describe('GET /api/organization', () => {
       role: 'member',
       aiEnabled: false,
       aiAllowed: true,
+      auditRetentionDays: 365,
     });
     expect(storage.getOrganizationMembership).toHaveBeenCalledWith(7);
     expect(storage.getOrganization).toHaveBeenCalledWith(3);

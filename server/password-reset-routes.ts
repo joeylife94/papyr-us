@@ -28,6 +28,7 @@ import {
   requireSameOriginJson,
 } from './organization-invitation-routes.js';
 import { isEmailConfigured, sendEmail } from './services/email.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 import logger from './services/logger.js';
 import { notifySessionsEnded } from './services/page-access-events.js';
 import { clearSessionCookies } from './session-cookies.js';
@@ -176,6 +177,13 @@ export function registerPasswordResetRoutes(app: Express, storage: DBStorage) {
       );
       if (userId === null) return res.status(400).json(RESET_LINK_INVALID_BODY);
       clearSessionCookies(res);
+      await recordAuditEvent(storage, {
+        actorUserId: userId,
+        eventType: 'auth.password.reset',
+        targetType: 'user',
+        targetId: userId,
+        ...requestAuditContext(req),
+      });
       res.json({ message: 'Password changed. Sign in with the new password' });
       await notifySessionsEnded(userId);
     } catch (error) {

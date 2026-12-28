@@ -38,6 +38,9 @@
  * - drizzle/0034_add_password_reset.sql (WP16a): adds users.password_changed_at (NULL for every
  *   account that exists) and password_reset_tokens (token hashes only); its down file refuses
  *   while a password changed in the last 30 days.
+ * - drizzle/0035_add_audit_events.sql (#124 X2): adds organizations.audit_retention_days (default
+ *   365) and the append-only audit_events table; its down file refuses while any audit event
+ *   exists or any organization has a non-default retention period.
  *
  * All add their columns and constraints under the names push expects, so push then has nothing
  * left to change. All are idempotent, so running this on every deploy is safe.
@@ -81,6 +84,7 @@ const MIGRATIONS = [
   '0032_add_comment_threads',
   '0033_add_page_yjs_states',
   '0034_add_password_reset',
+  '0035_add_audit_events',
 ];
 const sqlPaths = (down ? [...MIGRATIONS].reverse() : MIGRATIONS).map((name) =>
   fileURLToPath(new URL(`../drizzle/${name}${down ? '.down' : ''}.sql`, import.meta.url))

@@ -11,6 +11,7 @@ import { MembersTab } from '@/components/organization/members-tab';
 import { TeamsTab } from '@/components/organization/teams-tab';
 import { SettingsTab } from '@/components/organization/settings-tab';
 import { InvitationsTab } from '@/components/organization/invitations-tab';
+import { AuditTab } from '@/components/organization/audit-tab';
 import { ROLE_LABELS } from '@/components/organization/messages';
 import { myAiLineFor } from '@/lib/ai-gate';
 
@@ -109,12 +110,15 @@ export default function OrganizationPage() {
           </Notice>
         ) : (
           <Tabs defaultValue="members" className="w-full">
-            <TabsList className="grid w-full max-w-lg grid-cols-4">
+            <TabsList className="grid w-full max-w-xl grid-cols-5">
               <TabsTrigger value="members">구성원</TabsTrigger>
               <TabsTrigger value="invitations" data-testid="invitations-trigger">
                 초대
               </TabsTrigger>
               <TabsTrigger value="teams">팀</TabsTrigger>
+              <TabsTrigger value="audit" data-testid="audit-trigger">
+                감사 로그
+              </TabsTrigger>
               <TabsTrigger value="settings">설정</TabsTrigger>
             </TabsList>
             <TabsContent value="members" className="mt-4">
@@ -129,6 +133,9 @@ export default function OrganizationPage() {
             </TabsContent>
             <TabsContent value="teams" className="mt-4">
               <TeamsTab userId={userId} />
+            </TabsContent>
+            <TabsContent value="audit" className="mt-4">
+              <AuditTab userId={userId} />
             </TabsContent>
             <TabsContent value="settings" className="mt-4">
               <SettingsTab userId={userId} organization={organization} />

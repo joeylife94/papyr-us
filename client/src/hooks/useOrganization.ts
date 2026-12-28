@@ -15,6 +15,8 @@ export interface CurrentOrganization {
   aiEnabled: boolean;
   /** The caller's own AI grant; a missing field counts as not granted. */
   aiAllowed: boolean;
+  /** How many days audit events are kept for this organization (default 365). */
+  auditRetentionDays?: number;
 }
 
 export interface UseOrganizationResult {

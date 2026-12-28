@@ -4,11 +4,17 @@
  */
 import type { Express, Response } from 'express';
 import { z } from 'zod';
-import { organizationRoles } from '../shared/schema.js';
+import {
+  AUDIT_RETENTION_DEFAULT_DAYS,
+  AUDIT_RETENTION_MAX_DAYS,
+  AUDIT_RETENTION_MIN_DAYS,
+  organizationRoles,
+} from '../shared/schema.js';
 import { authMiddleware } from './middleware.js';
 import { requireOrganizationRole, type OrganizationRequest } from './organization-guards.js';
 import { OrganizationBusyError, type DBStorage } from './storage.js';
 import { notifyPageAccessChanged } from './services/page-access-events.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 
 // Bodies are strict: a key the route does not name (organizationId, slug, id, userId, ...) is
 // refused, never ignored.
@@ -16,9 +22,20 @@ const updateSettingsSchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
     aiEnabled: z.boolean().optional(),
+    auditRetentionDays: z
+      .number()
+      .int()
+      .min(AUDIT_RETENTION_MIN_DAYS)
+      .max(AUDIT_RETENTION_MAX_DAYS)
+      .optional(),
   })
   .strict()
-  .refine((value) => value.name !== undefined || value.aiEnabled !== undefined);
+  .refine(
+    (value) =>
+      value.name !== undefined ||
+      value.aiEnabled !== undefined ||
+      value.auditRetentionDays !== undefined
+  );
 
 const changeRoleSchema = z.object({ role: z.enum(organizationRoles) }).strict();
 
@@ -42,7 +59,13 @@ function failure(res: Response, error: unknown) {
 
 export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
   const settingsBody = (
-    organization: { id: number; slug: string; name: string; aiEnabled: boolean },
+    organization: {
+      id: number;
+      slug: string;
+      name: string;
+      aiEnabled: boolean;
+      auditRetentionDays?: number;
+    },
     role: string,
     aiAllowed: unknown
   ) => ({
@@ -53,6 +76,7 @@ export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
     aiEnabled: organization.aiEnabled,
     // The caller's own grant; aiEnabled is the organization switch.
     aiAllowed: aiAllowed === true,
+    auditRetentionDays: organization.auditRetentionDays ?? AUDIT_RETENTION_DEFAULT_DAYS,
   });
 
   // The caller's own organization: the one their account belongs to, never one named by the
@@ -95,6 +119,22 @@ export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
         );
         if (!result.ok) return res.status(result.status).json(result.body);
         const { organization, role, aiAllowed } = result.value;
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.settings.updated',
+          targetType: 'organization',
+          targetId: organization.id,
+          ...requestAuditContext(req),
+          metadata: {
+            changedFields: Object.keys(parsed.data),
+            ...(parsed.data.aiEnabled !== undefined ? { aiEnabled: parsed.data.aiEnabled } : {}),
+            ...(parsed.data.auditRetentionDays !== undefined
+              ? { auditRetentionDays: parsed.data.auditRetentionDays }
+              : {}),
+          },
+        });
         return res.json(settingsBody(organization, role, aiAllowed));
       } catch (error) {
         return failure(res, error);
@@ -147,6 +187,16 @@ export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
           parsed.data.role
         );
         if (!result.ok) return res.status(result.status).json(result.body);
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.member.role_changed',
+          targetType: 'user',
+          targetId: targetUserId,
+          ...requestAuditContext(req),
+          metadata: { role: parsed.data.role },
+        });
         return res.json(result.value);
       } catch (error) {
         return failure(res, error);
@@ -173,6 +223,16 @@ export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
           parsed.data.aiAllowed
         );
         if (!result.ok) return res.status(result.status).json(result.body);
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.member.ai_access_changed',
+          targetType: 'user',
+          targetId: targetUserId,
+          ...requestAuditContext(req),
+          metadata: { aiAllowed: parsed.data.aiAllowed },
+        });
         return res.json(result.value);
       } catch (error) {
         return failure(res, error);
@@ -196,6 +256,15 @@ export function registerOrganizationRoutes(app: Express, storage: DBStorage) {
         if (!result.ok) return res.status(result.status).json(result.body);
         // Open realtime sessions of the removed account re-check what it may still read.
         await notifyPageAccessChanged(targetUserId);
+        await recordAuditEvent(storage, {
+          organizationId: req.organization!.id,
+          actorUserId: Number(req.user!.id),
+          actorEmail: req.user?.email ?? null,
+          eventType: 'organization.member.removed',
+          targetType: 'user',
+          targetId: targetUserId,
+          ...requestAuditContext(req),
+        });
         return res.json({ removed: true, ...result.value });
       } catch (error) {
         return failure(res, error);
