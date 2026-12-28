@@ -88,6 +88,10 @@ import {
   organizationRoles,
   type Organization,
   type OrganizationRole,
+  auditEvents,
+  type AuditEvent,
+  type AuditEventType,
+  type AuditTargetType,
   pageFavorites,
   type PageFavorite,
   activityFeed,
@@ -97,11 +101,15 @@ import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import {
   eq,
   like,
+  ilike,
   and,
   or,
   sql,
   desc,
   asc,
+  lt,
+  lte,
+  gte,
   isNull,
   isNotNull,
   inArray,
@@ -3514,7 +3522,7 @@ export class DBStorage {
   async updateOrganizationSettings(
     organizationId: number,
     actorUserId: number,
-    patch: { name?: string; aiEnabled?: boolean }
+    patch: { name?: string; aiEnabled?: boolean; auditRetentionDays?: number }
   ): Promise<
     OrganizationMutationResult<{
       organization: Organization;
@@ -3529,6 +3537,9 @@ export class DBStorage {
       const values: Partial<typeof organizations.$inferInsert> = { updatedAt: new Date() };
       if (patch.name !== undefined) values.name = patch.name;
       if (patch.aiEnabled !== undefined) values.aiEnabled = patch.aiEnabled;
+      if (patch.auditRetentionDays !== undefined) {
+        values.auditRetentionDays = patch.auditRetentionDays;
+      }
       const [row] = await tx
         .update(organizations)
         .set(values)
@@ -6862,6 +6873,99 @@ export class DBStorage {
       }
       return created;
     });
+  }
+
+  // ==================== Audit Trail (issue #124 X2) ====================
+
+  /** Append one security audit event. Applications only append; never update or delete rows here. */
+  async createAuditEvent(input: {
+    organizationId: number;
+    actorUserId: number | null;
+    actorEmail: string | null;
+    eventType: AuditEventType;
+    targetType: AuditTargetType;
+    targetId: string | null;
+    ipAddress: string | null;
+    userAgent: string | null;
+    metadata: Record<string, unknown>;
+  }): Promise<AuditEvent> {
+    const [row] = await this.db
+      .insert(auditEvents)
+      .values({
+        organizationId: input.organizationId,
+        actorUserId: input.actorUserId,
+        actorEmail: input.actorEmail,
+        eventType: input.eventType,
+        targetType: input.targetType,
+        targetId: input.targetId,
+        ipAddress: input.ipAddress,
+        userAgent: input.userAgent,
+        metadata: input.metadata,
+      })
+      .returning();
+    return row;
+  }
+
+  /**
+   * List audit events strictly scoped to one organization, newest first (by id DESC).
+   * Always filters by `organization_id = organizationId` so no cross-organization leak is possible.
+   */
+  async listAuditEvents(
+    organizationId: number,
+    filter: {
+      eventType?: AuditEventType;
+      targetType?: AuditTargetType;
+      actorUserId?: number;
+      from?: Date;
+      to?: Date;
+      q?: string;
+      beforeId?: number;
+      limit?: number;
+    } = {}
+  ): Promise<AuditEvent[]> {
+    const conditions: SQL[] = [eq(auditEvents.organizationId, organizationId)];
+    if (filter.eventType) conditions.push(eq(auditEvents.eventType, filter.eventType));
+    if (filter.targetType) conditions.push(eq(auditEvents.targetType, filter.targetType));
+    if (filter.actorUserId !== undefined) {
+      conditions.push(eq(auditEvents.actorUserId, filter.actorUserId));
+    }
+    if (filter.from) conditions.push(gte(auditEvents.createdAt, filter.from));
+    if (filter.to) conditions.push(lte(auditEvents.createdAt, filter.to));
+    if (filter.beforeId !== undefined) conditions.push(lt(auditEvents.id, filter.beforeId));
+    if (filter.q) {
+      const escaped = filter.q.replace(/[%_\\]/g, (ch) => `\\${ch}`);
+      const pattern = `%${escaped}%`;
+      const qCond = or(
+        ilike(auditEvents.eventType, pattern),
+        ilike(auditEvents.actorEmail, pattern),
+        ilike(auditEvents.targetId, pattern),
+        ilike(auditEvents.targetType, pattern)
+      );
+      if (qCond) conditions.push(qCond);
+    }
+
+    const limit = Math.min(Math.max(1, filter.limit ?? 50), 5000);
+    return this.db
+      .select()
+      .from(auditEvents)
+      .where(and(...conditions))
+      .orderBy(desc(auditEvents.id))
+      .limit(limit);
+  }
+
+  /**
+   * Delete expired audit events according to each organization's configured `audit_retention_days`.
+   * Returns the total number of deleted rows.
+   */
+  async purgeExpiredAuditEvents(now: Date = new Date()): Promise<number> {
+    const result = await this.db.execute(sql`
+      DELETE FROM audit_events AS ae
+      USING organizations AS o
+      WHERE ae.organization_id = o.id
+        AND ae.created_at < (${now.toISOString()}::timestamptz - make_interval(days => o.audit_retention_days))
+      RETURNING ae.id
+    `);
+    return result.rows.length;
   }
 }
 

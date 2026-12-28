@@ -465,6 +465,10 @@ export type Comment = typeof comments.$inferSelect;
 export const organizationRoles = ['owner', 'admin', 'member'] as const;
 export type OrganizationRole = (typeof organizationRoles)[number];
 
+export const AUDIT_RETENTION_DEFAULT_DAYS = 365;
+export const AUDIT_RETENTION_MIN_DAYS = 7;
+export const AUDIT_RETENTION_MAX_DAYS = 3650;
+
 export const organizations = pgTable('organizations', {
   id: serial('id').primaryKey(),
   slug: text('slug').notNull().unique(),
@@ -472,6 +476,10 @@ export const organizations = pgTable('organizations', {
   isActive: boolean('is_active').notNull().default(true),
   // Off for organizations created through the admin API; 0024 turned it on for organizations that existed before.
   aiEnabled: boolean('ai_enabled').notNull().default(false),
+  // Audit trail retention in days (issue #124 X2, owner decision #5: 365 days default).
+  auditRetentionDays: integer('audit_retention_days')
+    .notNull()
+    .default(AUDIT_RETENTION_DEFAULT_DAYS),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 });
@@ -893,6 +901,90 @@ export const passwordResetTokens = pgTable(
   },
   (table) => ({ userIdIdx: index('password_reset_tokens_user_id_idx').on(table.userId) })
 );
+
+// Audit trail (issue #124 X2, drizzle/0035_add_audit_events.sql): append-only security event log
+// scoped to an organization. Applications only insert; only the retention job deletes expired rows.
+export const auditEventTypes = [
+  'auth.register',
+  'auth.login.succeeded',
+  'auth.login.failed',
+  'auth.logout',
+  'auth.password.changed',
+  'auth.password.reset',
+  'organization.created',
+  'organization.owner.promoted',
+  'organization.settings.updated',
+  'organization.member.role_changed',
+  'organization.member.ai_access_changed',
+  'organization.member.removed',
+  'organization.invitation.created',
+  'organization.invitation.revoked',
+  'organization.invitation.accepted',
+  'team.member.added',
+  'team.member.role_changed',
+  'team.member.removed',
+  'page.permission.granted',
+  'page.permission.revoked',
+  'page.public_link.created',
+  'page.public_link.revoked',
+  'page.created',
+  'page.updated',
+  'page.deleted',
+  'page.restored',
+  'page.moved',
+] as const;
+export type AuditEventType = (typeof auditEventTypes)[number];
+
+export const auditTargetTypes = [
+  'user',
+  'organization',
+  'team',
+  'page',
+  'invitation',
+  'permission',
+  'public_link',
+  'session',
+] as const;
+export type AuditTargetType = (typeof auditTargetTypes)[number];
+
+export const auditEvents = pgTable(
+  'audit_events',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    actorEmail: text('actor_email'),
+    eventType: text('event_type').$type<AuditEventType>().notNull(),
+    targetType: text('target_type').$type<AuditTargetType>().notNull(),
+    targetId: text('target_id'),
+    ipAddress: text('ip_address'),
+    userAgent: text('user_agent'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => ({
+    orgCreatedIdx: index('audit_events_org_created_idx').on(
+      table.organizationId,
+      table.createdAt,
+      table.id
+    ),
+    orgTypeCreatedIdx: index('audit_events_org_type_created_idx').on(
+      table.organizationId,
+      table.eventType,
+      table.createdAt
+    ),
+    orgActorCreatedIdx: index('audit_events_org_actor_created_idx').on(
+      table.organizationId,
+      table.actorUserId,
+      table.createdAt
+    ),
+  })
+);
+
+export type AuditEvent = typeof auditEvents.$inferSelect;
+export type InsertAuditEvent = typeof auditEvents.$inferInsert;
 
 // Saved Views schema for customizable data views (table, kanban, calendar)
 export const savedViews = pgTable('saved_views', {

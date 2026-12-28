@@ -100,6 +100,27 @@ const teamsCreated = new promClient.Counter({
   registers: [register],
 });
 
+// Audit Trail Metrics (issue #124 X2)
+const auditEventsWritten = new promClient.Counter({
+  name: 'papyrus_audit_events_written_total',
+  help: 'Total number of audit events written',
+  labelNames: ['event_type'],
+  registers: [register],
+});
+
+const auditWriteFailures = new promClient.Counter({
+  name: 'papyrus_audit_write_failures_total',
+  help: 'Total number of failed audit event write attempts',
+  labelNames: ['event_type'],
+  registers: [register],
+});
+
+const auditRetentionPurged = new promClient.Counter({
+  name: 'papyrus_audit_retention_purged_total',
+  help: 'Total number of expired audit events removed by retention cleanup',
+  registers: [register],
+});
+
 // ==================== Middleware ====================
 
 /**
@@ -154,6 +175,9 @@ function normalizeRoute(path: string): string {
         'calendar',
         'notifications',
         'admin',
+        'organization',
+        'audit-events',
+        'export',
         'search',
         'ai',
         'health',
@@ -290,6 +314,15 @@ export const metrics = {
   trackPageCreated: () => pagesCreated.inc(),
   trackUserRegistered: () => usersRegistered.inc(),
   trackTeamCreated: () => teamsCreated.inc(),
+
+  // Audit trail metrics (issue #124 X2)
+  trackAuditEventWritten: (eventType: string) =>
+    auditEventsWritten.inc({ event_type: eventType }),
+  trackAuditWriteFailure: (eventType: string) =>
+    auditWriteFailures.inc({ event_type: eventType }),
+  trackAuditRetentionPurged: (count: number) => {
+    if (count > 0) auditRetentionPurged.inc(count);
+  },
 };
 
 export { register, promClient };

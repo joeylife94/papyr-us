@@ -35,6 +35,10 @@ export function SettingsTab({ userId, organization }: Props) {
   const [nameError, setNameError] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [confirmAiOn, setConfirmAiOn] = useState(false);
+  const currentRetention = organization.auditRetentionDays ?? 365;
+  const [retentionDraft, setRetentionDraft] = useState<string | null>(null);
+  const retentionText = retentionDraft ?? String(currentRetention);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
 
   // Every part of the app that reads the organization (the AI entry points included) asks again.
   const refreshOrganization = () =>
@@ -83,6 +87,36 @@ export function SettingsTab({ userId, organization }: Props) {
       setAiError(organizationErrorText(error));
     },
   });
+
+  const retentionMutation = useMutation({
+    mutationFn: (auditRetentionDays: number) =>
+      organizationRequest<CurrentOrganization>('/api/organization', {
+        method: 'PATCH',
+        body: { auditRetentionDays },
+      }),
+    onSuccess: (result) => {
+      setRetentionDraft(null);
+      refreshOrganization();
+      toast({
+        title: '감사 로그 보관 기간을 저장했습니다',
+        description: `${result.auditRetentionDays ?? currentRetention}일`,
+      });
+    },
+    onError: (error) => {
+      afterRefusal(error);
+      setRetentionError(organizationErrorText(error));
+    },
+  });
+
+  const saveRetention = () => {
+    setRetentionError(null);
+    const parsed = Number(retentionText.trim());
+    if (!Number.isInteger(parsed) || parsed < 7 || parsed > 3650) {
+      setRetentionError('보관 기간은 7일 이상 3650일 이하의 정수여야 합니다.');
+      return;
+    }
+    retentionMutation.mutate(parsed);
+  };
 
   const trimmed = name.trim();
   const unchanged = trimmed === organization.name;
@@ -183,6 +217,52 @@ export function SettingsTab({ userId, organization }: Props) {
             {aiError}
           </p>
         ) : null}
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-foreground">감사 로그 보관 기간</h2>
+        <form
+          className="space-y-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            saveRetention();
+          }}
+          noValidate
+        >
+          <Label htmlFor="organization-audit-retention">보관 일수 (7~3650일, 기본 365일)</Label>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Input
+              id="organization-audit-retention"
+              type="number"
+              min={7}
+              max={3650}
+              value={retentionText}
+              onChange={(event) => {
+                setRetentionDraft(event.target.value);
+                setRetentionError(null);
+              }}
+              data-testid="organization-retention-input"
+            />
+            <Button
+              type="submit"
+              disabled={
+                retentionText.trim() === String(currentRetention) || retentionMutation.isPending
+              }
+              data-testid="organization-retention-save"
+            >
+              {retentionMutation.isPending ? '저장 중…' : '저장'}
+            </Button>
+          </div>
+          {retentionError ? (
+            <p
+              className="text-sm text-destructive"
+              role="alert"
+              data-testid="organization-retention-error"
+            >
+              {retentionError}
+            </p>
+          ) : null}
+        </form>
       </section>
 
       <AlertDialog open={confirmAiOn} onOpenChange={setConfirmAiOn}>

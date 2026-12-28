@@ -318,6 +318,7 @@ describe('PATCH /api/organization', () => {
       role: 'admin',
       aiEnabled: true,
       aiAllowed: true,
+      auditRetentionDays: 365,
     });
     expect(storage.updateOrganizationSettings).toHaveBeenCalledWith(ORG, ADMIN, {
       name: 'Renamed',

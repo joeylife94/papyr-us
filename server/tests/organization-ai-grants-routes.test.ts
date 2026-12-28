@@ -426,6 +426,7 @@ describe('what the organization routes report about AI access', () => {
       role: 'owner',
       aiEnabled: true,
       aiAllowed: true,
+      auditRetentionDays: 365,
     });
     const notGranted = await call(MEMBER, 'get', '/api/organization');
     expect(notGranted.body).toEqual({
@@ -435,6 +436,7 @@ describe('what the organization routes report about AI access', () => {
       role: 'member',
       aiEnabled: true,
       aiAllowed: false,
+      auditRetentionDays: 365,
     });
   });
 
@@ -459,6 +461,7 @@ describe('what the organization routes report about AI access', () => {
       role: 'admin',
       aiEnabled: true,
       aiAllowed: false,
+      auditRetentionDays: 365,
     });
   });
 

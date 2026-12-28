@@ -48,6 +48,7 @@ test.describe('GET /api/organization', () => {
       expect(Object.keys(defaultBody).sort()).toEqual([
         'aiAllowed',
         'aiEnabled',
+        'auditRetentionDays',
         'id',
         'name',
         'role',

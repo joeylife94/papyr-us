@@ -35,6 +35,8 @@ const UP = read('0024_add_organization_ai_setting.sql');
 const DOWN = read('0024_add_organization_ai_setting.down.sql');
 // The storage scenario runs on the shape after 0025 (#124 X1c P5a): organization_members.ai_allowed.
 const AI_ACCESS = read('0025_add_organization_member_ai_access.sql');
+// and 0035 (#124 X2): organizations.audit_retention_days.
+const AUDIT_EVENTS = read('0035_add_audit_events.sql');
 
 const SCHEMAS = {
   upgrade: 'l4_x1c_base',
@@ -123,6 +125,7 @@ beforeAll(async () => {
   await run(st, M0022);
   await run(st, UP);
   await run(st, AI_ACCESS);
+  await run(st, AUDIT_EVENTS);
   process.env.DATABASE_URL = urlFor(SCHEMAS.storage);
   const { DBStorage } = await import('../../server/storage.js');
   storage = new DBStorage();

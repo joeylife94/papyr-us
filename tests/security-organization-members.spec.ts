@@ -257,6 +257,7 @@ test.describe('Organization member management', () => {
       expect(Object.keys(renamedBody).sort()).toEqual([
         'aiAllowed',
         'aiEnabled',
+        'auditRetentionDays',
         'id',
         'name',
         'role',

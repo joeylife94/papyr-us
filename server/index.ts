@@ -22,7 +22,9 @@ import { registerPageSharingRoutes } from './page-sharing-routes.js';
 import { registerOrganizationRoutes } from './organization-routes.js';
 import { registerOrganizationAdminRoutes } from './organization-admin-routes.js';
 import { registerOrganizationInvitationRoutes } from './organization-invitation-routes.js';
+import { registerAuditRoutes } from './audit-routes.js';
 import { registerPasswordResetRoutes } from './password-reset-routes.js';
+import { startAuditRetentionScheduler } from './services/audit-events.js';
 import { featureFlags } from './features.js';
 import { serveStaticAssets, serveIndex } from './static.js';
 import {
@@ -115,9 +117,11 @@ setupSecurity(app);
   registerTeamMembershipRoutes(app, storage);
   registerPageSharingRoutes(app, storage);
   registerOrganizationRoutes(app, storage);
+  registerAuditRoutes(app, storage);
   registerOrganizationInvitationRoutes(app, storage);
   registerPasswordResetRoutes(app, storage);
   if (featureFlags.FEATURE_ADMIN) registerOrganizationAdminRoutes(app, storage);
+  const auditRetentionScheduler = startAuditRetentionScheduler(storage);
   serveStaticAssets(app);
   const { httpServer } = await registerRoutes(app, storage);
 
@@ -162,6 +166,7 @@ setupSecurity(app);
   // Graceful shutdown logic
   const shutdown = (signal: string) => {
     log(`[SHUTDOWN] Received ${signal}. Shutting down gracefully...`);
+    auditRetentionScheduler.stop();
     markShuttingDown();
     // Force exit after 10 seconds if graceful close hangs (e.g. WebSocket connections)
     const forceTimer = setTimeout(() => {

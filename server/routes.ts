@@ -16,6 +16,7 @@ import {
   type AuthRequest,
 } from './middleware.js';
 import { config } from './config.js';
+import { recordAuditEvent, requestAuditContext } from './services/audit-events.js';
 import {
   createPageRequestSchema,
   updateWikiPageSchema,
@@ -552,6 +553,14 @@ export async function registerRoutes(
       }
 
       const { role } = setSessionCookies(res, newUser);
+      await recordAuditEvent(storage, {
+        actorUserId: newUser.id,
+        actorEmail: newUser.email,
+        eventType: 'auth.register',
+        targetType: 'user',
+        targetId: newUser.id,
+        ...requestAuditContext(req),
+      });
       res.status(201).json({
         message: 'User registered successfully',
         user: { id: newUser.id, name: newUser.name, email: newUser.email, role },
@@ -598,14 +607,40 @@ export async function registerRoutes(
       }
       const isPasswordValid = await bcrypt.compare(password, user.hashedPassword);
       if (!isPasswordValid) {
+        await recordAuditEvent(storage, {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          eventType: 'auth.login.failed',
+          targetType: 'session',
+          targetId: user.id,
+          ...requestAuditContext(req),
+          metadata: { reason: 'invalid_password' },
+        });
         return res.status(401).json({ message: 'Invalid credentials' });
       }
       // Said only to someone who knows the password: a deactivated account gets no session.
       if (!user.isActive) {
+        await recordAuditEvent(storage, {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          eventType: 'auth.login.failed',
+          targetType: 'session',
+          targetId: user.id,
+          ...requestAuditContext(req),
+          metadata: { reason: 'account_deactivated' },
+        });
         return res.status(403).json({ message: 'Account is deactivated' });
       }
 
       const { role } = setSessionCookies(res, user);
+      await recordAuditEvent(storage, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        eventType: 'auth.login.succeeded',
+        targetType: 'session',
+        targetId: user.id,
+        ...requestAuditContext(req),
+      });
 
       if (process.env.E2E_DEBUG_AUTH === '1' || process.env.NODE_ENV !== 'production') {
         logger.debug('[E2E DEBUG] login success:', { id: user.id, email: user.email, role });
@@ -690,7 +725,17 @@ export async function registerRoutes(
   });
 
   // Logout ? clear auth cookies
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', optionalAuth, async (req: AuthRequest, res) => {
+    if (req.user?.id) {
+      await recordAuditEvent(storage, {
+        actorUserId: Number(req.user.id),
+        actorEmail: req.user.email ?? null,
+        eventType: 'auth.logout',
+        targetType: 'session',
+        targetId: req.user.id,
+        ...requestAuditContext(req),
+      });
+    }
     res
       .clearCookie('accessToken', {
         httpOnly: true,
@@ -1080,6 +1125,16 @@ export async function registerRoutes(
         });
 
         // The revision is what the editor bases its first saves on.
+        await recordAuditEvent(storage, {
+          organizationId: page.organizationId,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.created',
+          targetType: 'page',
+          targetId: page.id,
+          ...requestAuditContext(req),
+          metadata: { teamId: page.teamId ?? null },
+        });
         res.status(201).json(withRevision(page));
       } catch (error) {
         if (error instanceof OrganizationRequiredError) return organizationRequired(req, res);
@@ -1198,6 +1253,16 @@ export async function registerRoutes(
           }
         }
 
+        await recordAuditEvent(storage, {
+          organizationId: page.organizationId,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.updated',
+          targetType: 'page',
+          targetId: page.id,
+          ...requestAuditContext(req),
+          metadata: { teamId: page.teamId ?? null, changesTeam, changesParent },
+        });
         res.json(withRevision(page));
       } catch (error) {
         if (error instanceof PageRevisionConflictError) {
@@ -1465,6 +1530,16 @@ export async function registerRoutes(
           });
         }
 
+        await recordAuditEvent(storage, {
+          organizationId: page.organizationId,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.deleted',
+          targetType: 'page',
+          targetId: page.id,
+          ...requestAuditContext(req),
+          metadata: { mode: 'trash', trashedCount: subtree.ids.length },
+        });
         res.json({ message: 'Page moved to trash', trashed: subtree.ids.length });
       } catch (error) {
         res.status(400).json({ message: 'Invalid page ID' });
@@ -1532,6 +1607,16 @@ export async function registerRoutes(
         // edit again
         for (const pageId of together) await notifyPageRestored(pageId);
         const restored = await storage.getWikiPage(id);
+        await recordAuditEvent(storage, {
+          organizationId: restored?.organizationId ?? null,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.restored',
+          targetType: 'page',
+          targetId: id,
+          ...requestAuditContext(req),
+          metadata: { restoredCount: together.length },
+        });
         res.json({ ...restored, restoredCount: together.length });
       } catch (error) {
         logger.error('Error restoring page:', { error });
@@ -1552,6 +1637,15 @@ export async function registerRoutes(
         if (!deleted) {
           return res.status(404).json({ error: 'Page not found' });
         }
+        await recordAuditEvent(storage, {
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.deleted',
+          targetType: 'page',
+          targetId: id,
+          ...requestAuditContext(req),
+          metadata: { mode: 'permanent' },
+        });
         res.json({ message: 'Page permanently deleted' });
       } catch (error) {
         logger.error('Error permanently deleting page:', { error });
@@ -2656,6 +2750,20 @@ export async function registerRoutes(
       // The grantee's open sessions (every member of a granted team) check again now
       await notifyGrantChanged(storage, permissionData);
       if (permissionData.entityType === 'public') await notifyPublicAccessChanged(pageId);
+      await recordAuditEvent(storage, {
+        actorUserId: req.user?.id ? Number(req.user.id) : null,
+        actorEmail: req.user?.email ?? null,
+        eventType: 'page.permission.granted',
+        targetType: 'permission',
+        targetId: permission?.id ?? pageId,
+        ...requestAuditContext(req),
+        metadata: {
+          pageId,
+          entityType: permissionData.entityType,
+          entityId: permissionData.entityId ?? null,
+          permission: permissionData.permission,
+        },
+      });
       res.status(201).json(permission);
     } catch (error) {
       res.status(400).json(failureBody('Invalid permission data', error));
@@ -2700,6 +2808,18 @@ export async function registerRoutes(
         if (existing) await notifyGrantChanged(storage, existing);
         if (existing?.entityType === 'public') await notifyPublicAccessChanged(pageId);
 
+        await recordAuditEvent(storage, {
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.permission.revoked',
+          targetType: 'permission',
+          targetId: permissionId,
+          ...requestAuditContext(req),
+          metadata: {
+            pageId,
+            entityType: existing?.entityType ?? null,
+          },
+        });
         res.json({ message: 'Permission removed successfully' });
       } catch (error) {
         res.status(500).json(failureBody('Failed to remove permission', error));
@@ -2765,6 +2885,19 @@ export async function registerRoutes(
 
         const link = await storage.createPublicLink(linkData);
 
+        await recordAuditEvent(storage, {
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.public_link.created',
+          targetType: 'public_link',
+          targetId: link?.id ?? pageId,
+          ...requestAuditContext(req),
+          metadata: {
+            pageId,
+            permission: linkPermission,
+            hasPassword: Boolean(hashedPassword),
+          },
+        });
         // Don't send password hash to client
         res.status(201).json(toShareLink(link));
       } catch (error) {
@@ -2789,6 +2922,15 @@ export async function registerRoutes(
           return res.status(404).json({ message: 'Share link not found' });
         }
 
+        await recordAuditEvent(storage, {
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.public_link.revoked',
+          targetType: 'public_link',
+          targetId: pageId,
+          ...requestAuditContext(req),
+          metadata: { pageId },
+        });
         res.json({ message: 'Share link deleted successfully' });
       } catch (error) {
         res.status(500).json(failureBody('Failed to delete share link', error));
@@ -2918,6 +3060,16 @@ export async function registerRoutes(
         }
         const ordered = orderWithMove(siblings, id, afterId);
         await storage.placePageInTree(id, parentId, ordered);
+        await recordAuditEvent(storage, {
+          organizationId: page.organizationId,
+          actorUserId: req.user?.id ? Number(req.user.id) : null,
+          actorEmail: req.user?.email ?? null,
+          eventType: 'page.moved',
+          targetType: 'page',
+          targetId: id,
+          ...requestAuditContext(req),
+          metadata: { parentId },
+        });
         res.json({ id, parentId, position: ordered.indexOf(id) });
       } catch (error) {
         logger.error('Page move failed', { pageId: id, error: (error as Error)?.message });
@@ -5960,6 +6112,14 @@ export async function registerRoutes(
       // The person who changed it stays signed in, with the version this change stored; their
       // connections reconnect with these
       setSessionCookies(res, { id: user.id, email: user.email, passwordChangedAt });
+      await recordAuditEvent(storage, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        eventType: 'auth.password.changed',
+        targetType: 'user',
+        targetId: user.id,
+        ...requestAuditContext(req),
+      });
       res.json({ message: 'Password changed successfully' });
       await notifySessionsEnded(user.id);
     } catch (error) {

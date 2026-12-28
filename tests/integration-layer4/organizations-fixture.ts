@@ -90,6 +90,12 @@ const PASSWORD_RESET_MIGRATION = readFileSync(
   'utf8'
 );
 
+// 0035 (#124 X2) adds organizations.audit_retention_days and the append-only audit_events table.
+const AUDIT_EVENTS_MIGRATION = readFileSync(
+  new URL('../../drizzle/0035_add_audit_events.sql', import.meta.url),
+  'utf8'
+);
+
 /**
  * Applies 0022 to a pre-organization test schema and returns the default organization's id.
  * `schema` names the test schema when `pool` does not already use it as its search path.
@@ -132,6 +138,7 @@ export async function addOrganizations(
     await client.query(COMMENT_THREADS_MIGRATION);
     await client.query(PAGE_YJS_STATES_MIGRATION);
     await client.query(PASSWORD_RESET_MIGRATION);
+    await client.query(AUDIT_EVENTS_MIGRATION);
     const { rows } = await client.query(`SELECT id FROM organizations WHERE slug = 'default'`);
     const organizationId = Number(rows[0].id);
     // The trigger names its schema, so inserts through a pool without the search path work too.
