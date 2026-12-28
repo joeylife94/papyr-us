@@ -22,7 +22,7 @@ BEGIN
   IF to_regclass('organizations') IS NOT NULL
      AND EXISTS (
        SELECT 1 FROM information_schema.columns
-       WHERE table_schema = 'public'
+       WHERE table_schema = current_schema()
          AND table_name = 'organizations'
          AND column_name = 'audit_retention_days'
      ) THEN
