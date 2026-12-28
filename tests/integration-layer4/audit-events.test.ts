@@ -78,8 +78,9 @@ beforeAll(async () => {
   );
   org2Id = Number(rows[0].id);
 
+  process.env.DATABASE_URL = scopedUrl;
   const { DBStorage } = await import('../../server/storage.js');
-  storage = new DBStorage(scopedUrl);
+  storage = new DBStorage();
 });
 
 afterAll(async () => {
